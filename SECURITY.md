@@ -1,8 +1,9 @@
 # Reporting a security issue
 
-Use GitHub's **Report a vulnerability** option under **Security** if available.
-Otherwise contact a maintainer through the existing private project channel.
-Keep sensitive details out of issues, discussions and pull requests.
+Use **Security → Report a vulnerability** on the affected repository for a
+private report. If that option is unavailable, open an issue requesting
+a private contact method. Do not include any details about the issue in
+that request. Keep sensitive information out of discussions and pull requests.
 
 Include the affected revision, impact and a minimal reproducer. Remove access
 tokens, device identifiers, personal paths, raw captures and firmware dumps.

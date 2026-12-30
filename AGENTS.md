@@ -24,10 +24,10 @@ within the owner's authorization.
 4. Review staged changes. Use the [commit rules](CONTRIBUTING.md). Use English
    for all commit messages, source, and engineering documents. Keep the two
    README files in sync. Only commit authorized work.
-5. Stop at local review while private. Never push, post an issue, open a public
+5. Never push, post an issue, open a
    PR, change visibility, or publish without explicit authorization.
 
 Keep private logs, toolchains, binaries and device identifiers out of Git.
 Separate host, build, emulation and physical observations. Device operations
 need explicit current authorization and a confirmed target and interface.
-Never erase by default. Follow the [private terms](LICENSE.md).
+Never erase by default. Follow the [license terms](LICENSE.md).

@@ -1,10 +1,12 @@
-# Private release candidate
+# License
 
-This checkout is private. No public license is granted for original
-esp-blood work. Keep source, history and build artifacts private until
-the owner authorizes publication.
+Original source code, tests and documentation in this repository are
+available under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
 
-The proposed source license for original code, tests and documentation
-is `MIT OR Apache-2.0`. The [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE)
-texts are staged for release review. Third-party material retains its
-existing terms. See [third-party notices](THIRD_PARTY.md).
+The SPDX expression for that choice is `MIT OR Apache-2.0`.
+
+Third-party material retains its own terms. See [third-party notices](THIRD_PARTY.md)
+and the notices in individual files. The source license does not grant
+rights to project logos or trademarks. Review any redistributed firmware,
+tools or vendor data separately.
