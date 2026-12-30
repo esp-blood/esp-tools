@@ -1,0 +1,5 @@
+Package {
+    name: "verify"
+    entry: "verify.main"
+    caps: [.Env, .Fs, .Stdio]
+}

@@ -1,0 +1,96 @@
+namespace abi
+
+priv struct Interface {
+    name: str
+    prefix: str
+    imports: Vec<str>
+}
+
+priv fn hal_interface() -> Interface {
+    let imports = Vec.new<str>()
+    imports.push("esp_blood_load32")
+    imports.push("esp_blood_store32")
+    Interface { name: "esp32s3_hal", prefix: "esp32s3_", imports }
+}
+
+priv fn add_symbol(body: str, symbol: str) -> str fails { Invalid } {
+    let parts = std.text.splitn(body, "symbols: [", 2)
+    require(parts.len() == 2, "missing FFI symbol list")?
+    "${parts[0]}symbols: [\"$symbol\",${parts[1]}"
+}
+
+priv fn check_manifest(body: str, package_name: str, exports: Vec<str>, imports: [str]) fails { Invalid } {
+    let quoted = std.text.split(body, "\"")
+    let names = Vec.new<str>()
+    for i in 0..quoted.len() {
+        if i % 2 == 1 && identifier(quoted[i]) { names.push(quoted[i].clone()) }
+    }
+    let expected = exports.clone()
+    expected.push(package_name.clone())
+    for name in imports { expected.push(name.clone()) }
+    names.sort()
+    expected.sort()
+    require(names == expected, "manifest and ABI differ")?
+}
+
+// mutatrum/blood 8521d2d, compiler/llvm/signal_safe_tests.blood and
+// compiler/drive/build/targets.blood. Bare callbacks keep checked faults
+// as llvm.trap. Typed @c_symbol imports root the otherwise hidden entries.
+priv fn lower_exports(body: str, filename: str, mut seen: Vec<str>) -> str fails { Invalid } {
+    let chunks = std.text.split(body, "@export(\"")
+    let output = chunks[0].clone()
+    for i in 1..chunks.len() {
+        let parts = std.text.splitn(chunks[i], "\")", 2)
+        require(parts.len() == 2 && identifier(parts[0]), "unsupported export in $filename")?
+        seen.push(parts[0].clone())
+        output.push("@c_fn(\"${parts[0]}\", signal_safe: true)${parts[1]}")
+    }
+    require(!std.text.contains(output, "@export"), "unsupported export in $filename")?
+    output
+}
+
+priv fn root_source(package_name: str, entries: Vec<Entry>) -> str {
+    let output = "namespace $package_name\nextern service EntryRoots {\n"
+    let refs = Vec.new<str>()
+    for entry in entries {
+        let name = entry.name
+        output.push("    @c_symbol(\"$name\") fn $name() -> std.ffi.CFn<${entry.signature}>\n")
+        refs.push("EntryRoots.$name().raw()")
+    }
+    output.push("}\n@export(\"entry_roots\") pub fn roots() -> u64 needs { EntryRoots } {\n    ")
+    output.push(std.text.join(refs, " | "))
+    output.push("\n}\n")
+    output
+}
+
+priv fn stage(source: str, dest: str, api: Interface, header: str, native_header: str) -> Vec<str>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let entries = parse_header(std.sys.Fs.read_text(header)?, api.prefix)?
+    let exports = Vec.new<str>()
+    let output = "#pragma once\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+    for entry in entries {
+        exports.push(entry.name.clone())
+        output.push("${entry.prototype}\n")
+    }
+    output.push("#ifdef __cplusplus\n}\n#endif\n")
+
+    let manifest = std.sys.Fs.read_text("$source/package.blood")?
+    check_manifest(manifest, api.name, exports, api.imports)?
+    let seen = Vec.new<str>()
+    std.sys.Fs.create_dir(dest)?
+    for file in std.sys.Fs.list(source)? {
+        let name = file.name
+        if !std.text.ends_with(name, ".blood") || name == "package.blood" { continue }
+        require(name != "roots.blood", "reserved roots.blood in input")?
+        let body = std.sys.Fs.read_text("$source/$name")?
+        std.sys.write_text("$dest/$name", lower_exports(body, name, mut seen)?)?
+    }
+    let expected = exports.clone()
+    seen.sort()
+    expected.sort()
+    require(seen == expected, "exports differ from generated ABI")?
+    std.sys.write_text("$dest/package.blood", add_symbol(manifest, "entry_roots")?)?
+    std.sys.write_text("$dest/roots.blood", root_source(api.name, entries))?
+    std.sys.write_text(native_header, output)?
+    exports
+}

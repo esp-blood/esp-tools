@@ -1,0 +1,5 @@
+Package {
+    name: "commit"
+    entry: "commit.main"
+    caps: [.Fs, .Env, .Stdio]
+}

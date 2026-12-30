@@ -1,0 +1,151 @@
+namespace build
+
+priv const GCC: str = "xtensa-esp32s3-elf-gcc"
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+priv fn linker(plan: Options, work: str, elf: str) -> std.sys.Command {
+    let cmd = command(GCC, ["-nostdlib", "-static", "-Wl,--gc-sections,--fatal-warnings"])
+    for path in plan.scripts {
+        cmd.args.push("-T")
+        cmd.args.push(path.clone())
+    }
+    cmd.args.push("-T")
+    cmd.args.push("${plan.sdk}/esp-rt/esp32s3/ram.ld")
+    cmd.args.push("$work/start.o")
+    cmd.args.append_cloned(plan.before)
+    cmd.args.push("$work/app/lib${plan.package}.a")
+    for service in plan.services {
+        let package = stem(service)
+        cmd.args.push("$work/$package/$package.o")
+        if service == "esp-alloc" { cmd.args.push("$work/region.o") }
+    }
+    cmd.args.append_cloned(plan.insert)
+    cmd.args.push("$work/hal/libesp32s3_hal.a")
+    cmd.args.push("-o")
+    cmd.args.push(elf.clone())
+    cmd
+}
+
+priv fn execute(cmd: std.sys.Command) -> str
+    needs { std.sys.Process } fails { BuildError, std.sys.IoError } {
+    let output = std.sys.Process.run_status(cmd)?
+    match output.status {
+        .Code { code: 0 } => output.stdout,
+        .Code { code } => fail BuildError { message: "${cmd.program} exited with status $code" },
+        _ => fail BuildError { message: "${cmd.program} stopped unexpectedly" },
+    }
+}
+
+priv fn run(cmd: std.sys.Command)
+    needs { std.sys.Process } fails { BuildError, std.sys.IoError } {
+    let _ = execute(cmd)?
+}
+
+priv fn compile(plan: Options, esp: str, work: str)
+    needs { std.sys.Process } fails { BuildError, std.sys.IoError } {
+    let sdk = plan.sdk
+    // Only the snapshot check runs from the SDK. All other paths belong to the caller.
+    let pac = command(esp, ["run", "tests/pac"])
+    std.sys.in_dir(mut pac, sdk)
+    run(pac)?
+    run(command("$sdk/tools/build-library.sh", [
+        "esp32s3", plan.package.clone(), plan.source.clone(), "$work/app",
+    ]))?
+    run(command(esp, ["abi", "hal", sdk.clone(), "$work/hal"]))?
+    run(command(GCC, ["-c", "$sdk/esp-rt/esp32s3/start.S", "-o", "$work/start.o"]))?
+    for service in plan.services {
+        let source = "$sdk/$service"
+        let package = stem(service)
+        let cmd = command(esp, [
+            "abi", "compile", sdk.clone(), source.clone(), package.clone(), "${package}_", "$work/$package",
+        ])
+        if service == "esp-println" {
+            let lookup = command(esp, ["abi", "imports", source, "$work/hal/esp32s3_hal.h"])
+            lookup.stdout = .Capture
+            let imports = std.text.lines(execute(lookup)?)
+            cmd.args.append_move(move imports)
+        } else {
+            cmd.args.push("esp_blood_load32")
+            cmd.args.push("esp_blood_store32")
+        }
+        run(cmd)?
+        if service == "esp-alloc" {
+            run(command(GCC, ["-c", "$sdk/esp-alloc/region.S", "-o", "$work/region.o"]))?
+        }
+    }
+}
+
+priv fn empty_dir(path: str) needs { std.sys.Fs } fails { BuildError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    if !std.sys.Fs.list(path)?.is_empty() {
+        fail BuildError { message: "expected an empty output directory: $path" }
+    }
+}
+
+priv fn build(plan: Options, esp: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BuildError, std.sys.IoError } {
+    if plan.mode is .Prepare(work) {
+        empty_dir(work)?
+        compile(plan, esp, work)?
+        return
+    }
+
+    empty_dir(plan.out)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("esp-build")
+    let tmp = "${std.sys.temp_dir()}/esp-build-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(tmp, 0o700)?
+    defer std.sys.Fs.remove_tree(tmp)?
+
+    let work = if plan.mode is .Reuse(path) {
+        path.clone()
+    } else {
+        compile(plan, esp, tmp)?
+        tmp.clone()
+    }
+    let elf = "$tmp/image.elf"
+    let bin = "$tmp/image.bin"
+    run(linker(plan, work, elf))?
+    run(command("xtensa-esp-elf-size", [elf.clone()]))?
+    if plan.elf_only || !plan.profile.is_empty() {
+        run(command(esp, ["verify", "--elf", elf.clone()]))?
+    }
+    if !plan.elf_only {
+        for step in ["pack", "verify"] {
+            let cmd = command(esp, [step.clone(), elf.clone(), bin.clone()])
+            cmd.args.append_cloned(plan.profile)
+            run(cmd)?
+        }
+    }
+
+    // Publish only verified products. Never replace output another build just created.
+    let copy = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let _ = std.sys.Fs.copy_file_with(elf, "${plan.out}/image.elf", copy)?
+    if !plan.elf_only {
+        let _ = std.sys.Fs.copy_file_with(bin, "${plan.out}/image.bin", copy)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out("$USAGE\nRepeat --with for esp-alloc, esp-rtos and esp-println. Use an empty OUT.\n")?
+            return 0
+        }
+        let plan = parse(args)?
+        let esp = std.sys.Env.var("ESP") ?? ""
+        if esp == "" { fail BuildError { message: "set ESP to the esp executable" } }
+        build(plan, esp)?
+        0
+    } catch {
+        BuildError { message } => { std.sys.Stdio.eprintln("esp build: $message"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("esp build: $path ($kind)"); 1 },
+    }
+}

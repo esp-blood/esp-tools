@@ -1,0 +1,192 @@
+namespace verify
+
+// ELF32 little-endian, System V ABI chapters 4 and 5. Check each entire
+// record/table first. Widen all offsets and lengths before arithmetic.
+priv fn word(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn half(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/include/soc/soc.h SOC_DIRAM_* and
+// components/bootloader/subproject/main/ld/esp32s3/bootloader.memory.ld.in.
+// Both buses alias SRAM. Exclude cache, ROM stacks and download buffers.
+priv const DRAM: u64 = 0x3fc88000
+priv const LIMIT: u64 = 0x3fcd7e00
+priv const ALIAS: u64 = 0x6f0000
+
+priv fn physical(address: u64, size: u64) -> u64 fails { Invalid } {
+    let base = if address >= DRAM + ALIAS { address - ALIAS } else { address }
+    if base < DRAM || size == 0 || base + size > LIMIT {
+        fail Invalid { reason: "outside usable SRAM at 0x${hex(address)}" }
+    }
+    base
+}
+
+@derive(Copy)
+priv struct Load { address: u64, size: u64, offset: u64, flags: u64 }
+
+@derive(Copy)
+priv struct Chunk { offset: u64, size: u64, padded: u64 }
+
+priv struct Layout { entry: u64, chunks: Map<u64, Chunk> }
+
+@derive(Copy)
+priv struct Boundaries { start: u64, lo: u64, hi: u64, bss: u64, end: u64 }
+
+priv fn read_loads(elf: [u8], ph: u64, count: u64) -> Vec<Load> fails { Invalid } {
+    require(ph + count * 32 <= elf.len(), "truncated ELF program table")?
+    let loads = Vec.new<Load>()
+    for i in 0..count {
+        let pos = ph + i * 32
+        let kind = word(elf, pos)
+        require(kind != 2 && kind != 3 && kind != 7, "dynamic loading and TLS are unsupported")?
+        let memory = word(elf, pos + 20)
+        if kind != 1 || memory == 0 { continue }
+        let offset = word(elf, pos + 4)
+        let address = word(elf, pos + 8)
+        let size = word(elf, pos + 16)
+        require(address == word(elf, pos + 12) && size <= memory && offset + size <= elf.len(),
+                "bad PT_LOAD")?
+        let _ = physical(address, memory)?
+        loads.push(Load { address, size, offset, flags: word(elf, pos + 24) })
+    }
+    loads
+}
+
+priv fn read_symbols(elf: [u8], sh: u64, count: u64) -> Boundaries fails { Invalid } {
+    let symbols = Map.new<str, u64>()
+    for i in 0..count {
+        let pos = sh + i * 40
+        if word(elf, pos + 4) != 2 { continue } // SHT_SYMTAB
+        let offset = word(elf, pos + 16)
+        let size = word(elf, pos + 20)
+        let link = word(elf, pos + 24)
+        require(word(elf, pos + 36) == 16 && link < count && size % 16 == 0 &&
+                offset + size <= elf.len(), "bad symbol table")?
+        let names = sh + link * 40
+        let start = word(elf, names + 16)
+        let stop = start + word(elf, names + 20)
+        require(word(elf, names + 4) == 3 && stop <= elf.len(), "bad string table")?
+        for j in 0..(size / 16) {
+            let symbol = offset + j * 16
+            let index = word(elf, symbol)
+            if index == 0 { continue }
+            let at = start + index
+            require(at < stop, "invalid symbol name offset")?
+            let end = std.bytes.find_byte(elf, at, stop, 0)
+            require(end < stop, "unterminated symbol name")?
+            if half(elf, symbol + 14) == 0 {
+                fail Invalid { reason: "unresolved symbol at ELF offset 0x${hex(symbol)}" }
+            }
+            for name in ["_start", "__stack_bottom", "__stack_top", "__bss_start", "__bss_end"] {
+                if std.bytes.cmp(elf[at..end], name) is .Equal {
+                    require(!symbols.contains(name), "duplicate symbol $name")?
+                    symbols.insert(name.clone(), word(elf, symbol + 4))
+                    break
+                }
+            }
+        }
+    }
+    require(symbols.len() == 5, "missing startup or memory boundary symbols")?
+    let lo = symbols.get("__stack_bottom") ?? 0
+    let hi = symbols.get("__stack_top") ?? 0
+    let bss = symbols.get("__bss_start") ?? 0
+    let end = symbols.get("__bss_end") ?? 0
+    require(DRAM <= lo && lo < hi && hi <= LIMIT && (lo | hi) % 16 == 0, "invalid stack")?
+    require(DRAM <= bss && bss <= end && end <= LIMIT && (bss | end) % 4 == 0, "invalid BSS")?
+    Boundaries { start: symbols.get("_start") ?? 0, lo, hi, bss, end }
+}
+
+priv fn covered(loads: [Load], address: u64, size: u64, offset: u64, code: bool) -> bool {
+    for load in loads {
+        if load.address <= address && address + size <= load.address + load.size &&
+           offset == load.offset + address - load.address && (!code || (load.flags & 1) != 0) {
+            return true
+        }
+    }
+    false
+}
+
+// The exact two-segment layout is defined by esp-hal/esp-rt/esp32s3/ram.ld
+// and the __rt_state word in start.S. The emulator also runs other fixtures.
+priv fn check_rt(elf: [u8], loads: [Load], layout: Layout, bounds: Boundaries) fails { Invalid } {
+    let iram = 0x40378000u64
+    let dram = 0x3fca8000u64
+    require(layout.chunks.len() == 2 && layout.entry >= iram + 0x400,
+            "expected esp-rt vector, code and data layout")?
+    let .Some(code) = layout.chunks.lookup(iram) else {
+        fail Invalid { reason: "missing esp-rt code" }
+    }
+    let .Some(data) = layout.chunks.lookup(dram) else {
+        fail Invalid { reason: "missing esp-rt data" }
+    }
+    require(half(elf, 44) == 2 && loads.len() == 2, "expected two esp-rt load headers")?
+    for load in loads {
+        require((load.address == dram && load.size == data.padded && load.flags == 6) ||
+                (load.address == iram && load.size == code.padded && load.flags == 5),
+                "expected esp-rt read-write data and read-execute code")?
+    }
+    require(bounds.lo == 0x3fcc4000 && bounds.hi == 0x3fcc8000 &&
+            dram <= bounds.bss && bounds.bss < bounds.end && bounds.end <= bounds.lo,
+            "expected esp-rt stack and BSS")?
+    require(data.size >= 4 && word(elf, data.offset) == 0x424c4f44, "missing esp-rt data marker")?
+}
+
+priv fn read_elf(elf: [u8], strict: bool) -> Layout fails { Invalid } {
+    require(elf.len() >= 52, "truncated ELF header")?
+    require((std.bytes.cmp(elf[..7], b"\x7fELF\x01\x01\x01") is .Equal) &&
+            half(elf, 16) == 2 && half(elf, 18) == 94 && word(elf, 20) == 1,
+            "expected a little-endian Xtensa executable")?
+    require(half(elf, 40) == 52 && half(elf, 42) == 32 && half(elf, 46) == 40,
+            "bad ELF header widths")?
+    let loads = read_loads(elf, word(elf, 28), half(elf, 44))?
+    let sh = word(elf, 32)
+    let count = half(elf, 48)
+    require(sh + count * 40 <= elf.len(), "truncated ELF section table")?
+    let bounds = read_symbols(elf, sh, count)?
+    let entry = word(elf, 24)
+    require(entry == bounds.start, "ELF entry differs from _start")?
+    let spans: Vec<(u64, u64)> = [(bounds.lo, bounds.hi)]
+    if bounds.bss != bounds.end { spans.push((bounds.bss, bounds.end)) }
+    let chunks = Map.new<u64, Chunk>()
+    let entry_loaded = false
+    for i in 0..count {
+        let pos = sh + i * 40
+        let kind = word(elf, pos + 4)
+        let flags = word(elf, pos + 8)
+        let address = word(elf, pos + 12)
+        let offset = word(elf, pos + 16)
+        let size = word(elf, pos + 20)
+        require((flags & 0x400) == 0, "TLS section present")?
+        if (flags & 2) == 0 || size == 0 { continue }
+        if kind == 8 { // SHT_NOBITS
+            require((bounds.bss <= address && address + size <= bounds.end) ||
+                    (bounds.lo <= address && address + size <= bounds.hi),
+                    "unaccounted zero-fill memory")?
+            continue
+        }
+        require(kind == 1 && address % 4 == 0, "unsupported loadable section")?
+        let code = (flags & 4) != 0
+        require(covered(loads, address, size, offset, code), "section outside PT_LOAD")?
+        if code {
+            require(address >= DRAM + ALIAS, "code outside IRAM")?
+            if address <= entry && entry < address + size { entry_loaded = true }
+        }
+        // esptool v5.7.0 pads each bin_image.ELFSection to a word.
+        let padded = (size + 3) / 4 * 4
+        let base = physical(address, padded)?
+        spans.push((base, base + padded))
+        chunks.insert(address, Chunk { offset, size, padded })
+    }
+    require(entry_loaded, "entry outside executable code")?
+    spans.sort()
+    for i in 1..spans.len() {
+        require(spans[i - 1].1 <= spans[i].0, "overlap in physical SRAM")?
+    }
+    let layout = Layout { entry, chunks }
+    if strict { check_rt(elf, loads, layout, bounds)? }
+    layout
+}

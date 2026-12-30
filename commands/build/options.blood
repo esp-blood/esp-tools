@@ -1,0 +1,135 @@
+namespace build
+
+priv const USAGE: str = "usage: esp build [--sdk SDK] esp32s3 PACKAGE SOURCE OUT [--with SERVICE] [--prepare WORK | --reuse WORK] [--script FILE] [--before OBJ] [--insert OBJ] [--root SYMBOL] [--ldflag FLAG] [--profile SIZE_FREQ MIN MAX MAXBYTES | --elf-only]"
+
+@derive(Show)
+priv struct BuildError { message: str }
+
+priv enum Mode {
+    Build,
+    Prepare(str),
+    Reuse(str),
+}
+
+priv struct Options {
+    sdk: str,
+    package: str,
+    source: str,
+    out: str,
+    mode: Mode,
+    services: Vec<str>,
+    scripts: Vec<str>,
+    before: Vec<str>,
+    insert: Vec<str>,
+    profile: Vec<str>,
+    elf_only: bool,
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '_' && !std.text.is_ascii_alpha(b) && !(i > 0 && std.text.is_ascii_digit(b)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse(args: [str]) -> Options fails { BuildError } {
+    let plan = Options {
+        sdk: "", package: "", source: "", out: "", mode: .Build,
+        services: Vec.new(), scripts: Vec.new(), before: Vec.new(), insert: Vec.new(),
+        profile: Vec.new(), elf_only: false,
+    }
+    let position: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i = i + 1
+        if flag == "" { fail BuildError { message: USAGE } }
+        if flag.byte(0) != '-' {
+            match position {
+                0 => if flag != "esp32s3" { fail BuildError { message: "expected esp32s3, got $flag" } },
+                1 => {
+                    if !identifier(flag) { fail BuildError { message: "invalid Blood package: $flag" } }
+                    plan.package = flag.clone()
+                },
+                2 => plan.source = flag.clone(),
+                3 => plan.out = flag.clone(),
+                _ => fail BuildError { message: USAGE },
+            }
+            position = position + 1
+            continue
+        }
+        if flag == "--elf-only" {
+            plan.elf_only = true
+            continue
+        }
+        if flag == "--profile" {
+            if !plan.profile.is_empty() || args.len() - i < 4 {
+                fail BuildError { message: "expected one --profile SIZE_FREQ MIN MAX MAXBYTES" }
+            }
+            plan.profile.push("--profile")
+            for value in args[i..i + 4] {
+                if value.len() == 0 { fail BuildError { message: "empty profile value" } }
+                for j in 0..value.len() {
+                    if !std.text.is_ascii_digit(value.byte(j)) {
+                        fail BuildError { message: "expected decimal profile value, got $value" }
+                    }
+                }
+                plan.profile.push(value.clone())
+            }
+            i = i + 4
+            continue
+        }
+        let (key, value) = match try std.text.split_once(flag, "=") {
+            .Ok(pair) => (pair.before, pair.after),
+            .Err(_) => {
+                if i >= args.len() { fail BuildError { message: "unknown or incomplete argument: $flag" } }
+                i = i + 1
+                (flag.clone(), args[i - 1].clone())
+            },
+        }
+        if value == "" || (key != "--ldflag" && value.starts_with("-")) {
+            fail BuildError { message: "unknown or incomplete argument: $flag" }
+        }
+        match key {
+            "--sdk" => {
+                if plan.sdk != "" { fail BuildError { message: "duplicate --sdk" } }
+                plan.sdk = value.clone()
+            },
+            "--prepare" | "--reuse" => {
+                if !(plan.mode is .Build) { fail BuildError { message: "choose --prepare or --reuse once" } }
+                plan.mode = if key == "--prepare" { .Prepare(value.clone()) } else { .Reuse(value.clone()) }
+            },
+            "--with" => {
+                if value != "esp-println" && value != "esp-alloc" && value != "esp-rtos" {
+                    fail BuildError { message: "unknown service: $value" }
+                }
+                let seen = for service in plan.services {
+                    if service == value { break true }
+                } else { false }
+                if !seen { plan.services.push(value.clone()) }
+            },
+            "--script" => plan.scripts.push(value.clone()),
+            "--root" => {
+                if !identifier(value) { fail BuildError { message: "invalid root symbol: $value" } }
+                plan.before.push("-Wl,-u,$value")
+            },
+            "--before" | "--ldflag" => plan.before.push(value.clone()),
+            "--insert" => plan.insert.push(value.clone()),
+            _ => fail BuildError { message: "unknown option: $flag" },
+        }
+    }
+    if position != 4 { fail BuildError { message: USAGE } }
+    if plan.sdk == "" { plan.sdk = "." }
+    if plan.elf_only && !plan.profile.is_empty() {
+        fail BuildError { message: "cannot pack a profile in --elf-only mode" }
+    }
+    plan
+}
+
+priv fn stem(service: str) -> str {
+    std.text.replace(service, "-", "_")
+}

@@ -1,0 +1,116 @@
+namespace deps
+
+// Every Git write runs under a disposable root with no inherited Git variables,
+// user templates or hooks. Run the real binary so cwd and env overrides are tested.
+priv fn fixture_command(root: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = root.clone()
+    for a in ["-i", "PATH=$path", "HOME=$root", "TMPDIR=$root",
+              "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL="] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+priv fn fixture_git(repo: str, args: [str]) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let cmd = fixture_command(repo, ["git", "-c", "user.name=Fixture",
+                                    "-c", "user.email=noreply@example.invalid"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.text.trim(checked(cmd)?)
+}
+
+priv fn fixture_repo(repo: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { Problem, std.sys.IoError } {
+    std.sys.Fs.create_dir(repo)?
+    let _ = fixture_git(repo, ["init", "-q", "--template=", "--object-format=sha1"])?
+}
+
+priv fn snapshot(repo: str) -> str needs { std.sys.Process, std.sys.Env }
+    fails { Problem, std.sys.IoError } {
+    let _ = fixture_git(repo, ["add", "."])?
+    let _ = fixture_git(repo, ["commit", "-qm", "test(deps): record synthetic input"])?
+    fixture_git(repo, ["rev-parse", "HEAD"])?
+}
+
+priv fn expect(root: str, env: [str], args: [str], error: str)
+    needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = fixture_command(root, env)
+    std.sys.arg(mut cmd, std.sys.Process.self_path()?)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let result = std.sys.Process.run_status(cmd)?
+    let code: u8 = if error == "" { 0 } else { 1 }
+    if result.status != (std.sys.Exit.Code { code }) || !std.text.contains(result.stderr, error) {
+        fail Problem { message: "unexpected result for ${args[0]} (expected $code $error): ${result.status} ${result.stderr}" }
+    }
+}
+
+priv fn self_test() needs { std.sys.Env, std.sys.Process, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let cmd = offline_git("checkout")
+    for flag in ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "--no-replace-objects"] {
+        if !cmd.args.contains(flag) { fail Problem { message: "missing offline Git option $flag" } }
+    }
+    let temp = std.r#test.TempDir.with_prefix("deps")?
+    defer temp.close()?
+    let root = temp.path()
+    let app = "$root/consumer"
+    let sdk = "$root/esp-hal"
+    let bsp = "$root/esp-bsp"
+    std.sys.Fs.create_dir(app)?
+    fixture_repo(sdk)?
+    fixture_repo(bsp)?
+    std.sys.write_text("$sdk/sdk.txt", "pinned")?
+    let pin = snapshot(sdk)?
+    std.sys.write_text("$sdk/sdk.txt", "later")?
+    let newer = snapshot(sdk)?
+    let _ = fixture_git(sdk, ["replace", pin.clone(), newer.clone()])?
+    std.sys.write_text("$sdk/sdk.txt", "dirty")?
+    std.sys.write_text("$app/sdk.rev", "$pin\n")?
+    expect(app, [], ["sdk", "sdk only"], "")?
+    std.sys.write_text("$bsp/sdk.rev", pin)?
+    let board = snapshot(bsp)?
+    std.sys.write_text("$app/bsp.rev", "$board\n")?
+    expect(app, [], ["native", "."], "")?
+    for path in ["$app/sdk only/sdk.txt", "$app/sdk/sdk.txt"] {
+        if (std.sys.Fs.read_text(path) ?? "") != "pinned" {
+            fail Problem { message: "export did not preserve the pinned snapshot at $path" }
+        }
+    }
+    if (std.sys.Fs.read_text("$app/bsp/sdk.rev") ?? "") != pin {
+        fail Problem { message: "wrong BSP snapshot" }
+    }
+    expect(app, [], ["sdk", "sdk"], "exists")?
+
+    std.sys.Fs.rename(sdk, "$root/custom sdk")?
+    std.sys.Fs.rename(bsp, "$root/custom bsp")?
+    let overrides = ["ESP_BLOOD_ROOT=$root/custom sdk", "ESP_BLOOD_BSP_ROOT=$root/custom bsp"]
+    std.sys.Fs.create_dir("$app/work")?
+    expect(app, overrides, ["native", "work"], "")?
+    if (std.sys.Fs.read_text("$app/work/sdk/sdk.txt") ?? "") != "pinned" ||
+       (std.sys.Fs.read_text("$app/work/bsp/sdk.rev") ?? "") != pin {
+        fail Problem { message: "wrong overridden dependency snapshots" }
+    }
+    std.sys.write_text("$root/custom bsp/sdk.rev", newer)?
+    let mismatch = snapshot("$root/custom bsp")?
+    std.sys.write_text("$app/bsp.rev", mismatch)?
+    std.sys.Fs.create_dir("$app/reject")?
+    expect(app, overrides, ["native", "reject"], "same SDK")?
+    for bad in ["main", "abcdef0", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "$board\n\n"] {
+        std.sys.write_text("$app/bsp.rev", bad)?
+        expect(app, overrides, ["native", "reject"], "full lowercase")?
+    }
+    let tree = fixture_git("$root/custom sdk", ["rev-parse", "HEAD^{tree}"])?
+    std.sys.write_text("$app/sdk.rev", tree)?
+    expect(app, overrides, ["sdk", "bad"], "expected a commit")?
+    std.sys.Fs.symlink("../../escape", "$root/custom sdk/outside")?
+    let unsafe = snapshot("$root/custom sdk")?
+    std.sys.write_text("$app/sdk.rev", unsafe)?
+    expect(app, overrides, ["sdk", "bad"], "unsafe")?
+    if std.sys.Fs.exists("$app/bad")? || std.sys.Fs.exists("$app/reject/sdk")? ||
+       std.sys.Fs.exists("$app/reject/bsp")? {
+        fail Problem { message: "a rejected dependency was exported" }
+    }
+}

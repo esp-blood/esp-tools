@@ -1,0 +1,28 @@
+namespace verify
+
+test "parse a decimal flash profile without narrowing or accepting extra options" {
+    let qemu = parse_profile([])?
+    assert !qemu.strict && qemu.flash == 32 && qemu.minimum == 0 && qemu.maximum == 65535
+    let p = parse_profile(["--profile", "64", "1", "3", "8192"])?
+    assert p.strict && p.flash == 64 && p.minimum == 1 && p.maximum == 3 && p.limit == 8192
+    for bad in ["", "+1", "0x1", " 1", "-1", "256", "18446744073709551616"] {
+        assert (try parse_profile(["--profile", bad.clone(), "0", "1", "100"])) is .Err(_)
+    }
+    assert (try parse_profile(["--profile", "1", "1", "0", "100"])) is .Err(_)
+    assert (try parse_profile(["--profile", "1", "0", "65536", "100"])) is .Err(_)
+    assert (try parse_profile(["--profile", "1", "0", "1"])) is .Err(_)
+}
+
+test "aliases map to one SRAM range, excluding ROM space" {
+    assert physical(0x40378000, 4)? == physical(0x3fc88000, 4)?
+    assert (try physical(0x3fc88000, 0)) is .Err(_)
+    assert (try physical(0x3fcd7dfc, 5)) is .Err(_)
+    assert (try physical(0xffffffff, 0xffffffff)) is .Err(_)
+}
+
+test "reject short ELF files before reading offsets" {
+    let bytes = [0u8; 52]
+    for n in 0..=52u64 {
+        assert (try read_elf(bytes[..n], false)) is .Err(_)
+    }
+}

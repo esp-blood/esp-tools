@@ -1,0 +1,60 @@
+namespace abi
+
+test "a checked entry preserves scalar argument order, sign and return type" {
+    let abi = parse_header("extern uint32_t esp32s3_mix(int32_t n, uint32_t mask);\n", "esp32s3_")?
+    assert abi.len() == 1
+    assert abi[0].name == "esp32s3_mix"
+    assert abi[0].signature == "fn(i32, u32) -> u32"
+    let names = Vec.new<str>()
+    collect_imports("fn mix(n: i32, mask: u32) -> u32 = \"esp32s3_mix\"", "app.blood", abi, mut names)?
+    assert names.len() == 1
+    let wrong = try collect_imports("fn mix(n: u32, mask: i32) -> u32 = \"esp32s3_mix\"", "app.blood", abi, mut names)
+    assert wrong is .Err(_)
+}
+
+test "a missing, duplicate or wider declaration cannot pass staging" {
+    let proto = "extern int32_t esp32s3_gpio_read(int32_t pin);"
+    for header in ["", "$proto\n$proto", "extern int32_t esp32s3_gpio_read(int64_t pin);"] {
+        let result = try parse_header(header, "esp32s3_")
+        assert result is .Err(_)
+    }
+}
+
+test "only generated read-only constants can be localized" {
+    let key = "qconst_val_0123456789abcdef0123456789abcdef"
+    assert is_constant("00000000 R $key")
+    assert !is_constant("00000000 T $key")
+    assert !is_constant("00000000 R ${key}0")
+    assert !is_constant("00000000 R __blood_runtime")
+}
+
+test "TLS section flags are distinct from a .text section" {
+    assert has_tls("[ 9] .tbss NOBITS 0000 0000 0000 00 WAT 0 0 8")
+    assert !has_tls("[ 1] .text PROGBITS 0000 0000 0000 00 AX 0 0 4")
+}
+
+test "manifest and object checks reject surplus or missing symbols" {
+    let names = symbols("00000000 T poll\n00000010 T read\n", false)
+    let manifest = "name: \"serial\" symbols: [\"read\", \"poll\", \"load\"]"
+    check_manifest(manifest, "serial", names, ["load"])?
+    let extra = try check_manifest(manifest, "serial", names, ["load", "load"])
+    assert extra is .Err(_)
+    check_names(names, ["read", "poll"], "exports")?
+    let undeclared = try check_names(names, ["read"], "exports")
+    let missing = try check_names(names, ["read", "poll", "write"], "exports")
+    assert undeclared is .Err(_)
+    assert missing is .Err(_)
+}
+
+test "lower only supported exports and retain their typed roots" {
+    let names = Vec.new<str>()
+    let lowered = lower_exports("@export(\"poll\") pub fn poll() -> i32 { 0 }", "driver.blood", mut names)?
+    assert lowered == "@c_fn(\"poll\", signal_safe: true) pub fn poll() -> i32 { 0 }"
+    assert names.len() == 1 && names[0] == "poll"
+    let malformed = try lower_exports("@export(\"a-b\")", "driver.blood", mut names)
+    assert malformed is .Err(_)
+    let entries = parse_header("extern int32_t poll(void);", "poll")?
+    let roots = root_source("driver", entries)
+    assert std.text.contains(roots, "@c_symbol(\"poll\") fn poll() -> std.ffi.CFn<fn() -> i32>")
+    assert std.text.contains(roots, "EntryRoots.poll().raw()")
+}

@@ -1,0 +1,48 @@
+namespace abi
+
+priv fn test_stage(sdk: str, work: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let header = "$work/regular/esp32s3_hal.h"
+    let source = "$sdk/esp-hal/esp32s3"
+    let api = hal_interface()
+    let _ = stage(source, "$work/staged", api, header, "$work/native.h")?
+    let text = std.sys.Fs.read_text(header)?
+    let proto = "extern int32_t esp32s3_gpio_read(int32_t pin);"
+    require(std.text.contains(text, proto), "expected GPIO read declaration")?
+    for replacement in ["", "extern int32_t esp32s3_gpio_read(int64_t pin);"] {
+        std.sys.write_text("$work/bad.h", std.text.replace(text, proto, replacement))?
+        let expected = if replacement == "" { "manifest and ABI differ" } else { "unsupported parameter int64_t pin" }
+        let rejected = try {
+            let _ = stage(source, "$work/invalid", api, "$work/bad.h", "$work/invalid.h")?
+            false
+        } catch {
+            Invalid { message } => message == expected,
+            _ => ?,
+        }
+        require(rejected, "unexpected native ABI accepted or wrong diagnostic")?
+    }
+    std.sys.Stdio.write_out("Rejected a missing declaration and a non-32-bit argument\n")?
+}
+
+priv fn build_probe(sdk: str, work: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let source = "$sdk/esp-hal/esp32s3"
+    let fixture = "$sdk/tests/hal/checked"
+    let scratch = "$work/instrumented"
+    std.sys.Fs.create_dir(scratch)?
+    for file in std.sys.Fs.list(source)? {
+        let name = file.name
+        if name == "package.blood" {
+            let manifest = std.sys.Fs.read_text("$source/$name")?
+            std.sys.write_text("$scratch/$name", add_symbol(manifest, "esp32s3_checked_test")?)?
+        } else if name == "mmio.S" || std.text.ends_with(name, ".blood") {
+            require(name != "checked.blood", "reserved checked.blood in input")?
+            copy_file("$source/$name", "$scratch/$name")?
+        }
+    }
+    copy_file("$fixture/entry.blood", "$scratch/checked.blood")?
+    build_hal(sdk, scratch, "$work/out")?
+    let imports = hal_imports("$fixture/client", "$work/out/esp32s3_hal.h")?
+    let client = Interface { name: "checked_client", prefix: "probe", imports }
+    let _ = compile_bare(sdk, "$fixture/client", client, "$work/client", false)?
+}

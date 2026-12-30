@@ -1,0 +1,4 @@
+Package {
+    name: "abi"
+    caps: [.Fs, .Stdio, .Process, .Env]
+}

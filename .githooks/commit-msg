@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ -n "${ESP:-}" ]; then exec "$ESP" commit "$@"; fi
+root=$(CDPATH= cd "$(dirname "$0")/.." && pwd) || exit 1
+for cli in "$root/bin/esp" "$root/../esp-tools/bin/esp"; do
+    if [ -x "$cli" ]; then exec "$cli" commit "$@"; fi
+done
+exec esp commit "$@"

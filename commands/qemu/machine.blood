@@ -1,0 +1,84 @@
+namespace qemu
+
+// Espressif QEMU esp-develop-9.2.2-20250817, hw/xtensa/esp32s3.c:
+// esp32s3_init_spi_flash selects gd25q32. Omitting -kernel loads the S3 ROM.
+priv const FLASH_SIZE: u64 = 4 * 1024 * 1024
+priv const UART_LIMIT: u64 = 4096
+
+priv fn exchange(mut vm: std.sys.PipeChild, uart: str, ready: str, commands: str,
+                 mut monitor: std.bytes.Bytes)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let log = std.sys.Fs.read_regular_bounded(uart, UART_LIMIT)?
+        if std.bytes.find(log, 0, log.len(), ready) < log.len() {
+            // Drain UART and let the windowed call return before sampling PC.
+            std.sys.Clock.sleep(std.time.millis(200))
+            break
+        }
+        // Keep the greeting and catch early exit while polling the UART.
+        let n = vm.read_within(mut monitor, 20_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            e => fail e,
+        }
+        if n == 0 { return }
+    }
+    vm.write_all(commands)?
+    vm.close_stdin()
+    let stop = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= stop { fail std.sys.io(.TimedOut, "QEMU monitor") }
+        if vm.read_within(mut monitor, stop - now)? == 0 { break }
+    }
+}
+
+priv struct Capture { uart: str, monitor: str }
+
+priv fn run_vm(image: str, marker: str, commands: str)
+    -> Capture needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { Error, std.sys.IoError } {
+    let flash = std.sys.Fs.read_regular_bounded(image, FLASH_SIZE) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail Error { message: "Image must fit the 4 MiB emulated flash" },
+        e => fail e,
+    }
+    if flash.len() == 0 { fail Error { message: "Empty flash image" } }
+    flash.resize(FLASH_SIZE, 0xff)
+    let tmp = std.r#test.TempDir.with_prefix("esp-qemu")?
+    let dir = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let uart = "$dir/uart.log"
+    std.sys.Fs.write_atomic("$dir/flash.bin", flash)?
+    std.sys.write_text(uart, "")?
+
+    let cmd = std.sys.command("qemu-system-xtensa")
+    std.sys.in_dir(mut cmd, dir)
+    cmd.args = ["-machine", "esp32s3", "-no-user-config", "-nodefaults", "-display", "none",
+                "-nic", "none", "-no-reboot", "-drive", "file=flash.bin,if=mtd,format=raw",
+                "-serial", "file:uart.log", "-monitor", "stdio"]
+    cmd.timeout_ns = 11_000_000_000
+    let ready = if marker == "" { "entry 0x" } else { marker.clone() }
+    let raw = std.bytes.Bytes.new()
+    let vm = std.sys.spawn_stdin(cmd)?
+    let result = try exchange(mut vm, uart, ready, commands, mut raw)
+    if result is .Err(e) {
+        std.sys.PipeChild.abort(move vm)
+        if e.kind is .Invalid && e.path == uart {
+            fail Error { message: "Unexpected serial output volume" }
+        }
+        fail e.clone()
+    }
+    let out = std.sys.PipeChild.close(move vm)?
+    if out.status != (.Code { code: 0 }) {
+        fail Error { message: "QEMU exited ${out.status}: ${out.stderr}" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(uart, UART_LIMIT)?
+    let log = bytes.to_str() catch {
+        std.Malformed { .. } => fail Error { message: "Malformed UART transcript" },
+    }
+    raw.push_str(out.stdout)
+    let monitor = raw.to_str() catch {
+        std.Malformed { .. } => fail Error { message: "Malformed QEMU monitor transcript" },
+    }
+    Capture { uart: log, monitor }
+}

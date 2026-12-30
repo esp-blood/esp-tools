@@ -1,0 +1,44 @@
+namespace commit
+
+test "accept the supported types, optional scope and breaking change marker" {
+    for kind in ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"] {
+        assert check("$kind: update tools") is .None
+        assert check("$kind(0a.b/c_d-e)!: change behavior\n\nExplain why.\n") is .None
+    }
+    assert check("feat!: move tools") is .None
+    assert check("fix(hal): reset state: retry") is .None
+}
+
+test "reject invalid types, scopes, punctuation and subjects" {
+    for message in [
+        "", "# comment", "\nfix: missing first line", "bad: action", "FIX: action",
+        "fix(): action", "fix(-x): action", "fix(X): action", "fix(a b): action",
+        "fix(a)(b): action", "fix(abc: action", "fix!!: action", "fix:action",
+        "fix: ", "fix:  action", "fix: Action", "fix: action.", "fix: action\nBody"
+    ] {
+        assert check(message) is .Some(_)
+    }
+}
+
+test "count Unicode characters in the full subject" {
+    let title = "fix: a"
+    for _ in 0..66 { title.push("é") }
+    assert check(title) is .None
+    assert check("${title}x") is .Some(_)
+}
+
+test "ignore only Git comment lines and allow a whitespace separator" {
+    let han = std.text.from_scalar(0x4e00)
+    assert check("# $han\r\nfix: change\r\n# $han\r\n \t\r\nBody") is .None
+    assert check("fix: change\r# ignored\rBody") is .Some(_)
+    assert check("fix: change\n\n # $han") is .Some(_)
+    assert check("fix: change\n# comment\nBody") is .Some(_)
+}
+
+test "reject Han characters in the subject and body through the last line" {
+    for c in [0x3400u32, 0x9fff, 0xf900, 0xfaff, 0x20000, 0x323af] {
+        let han = std.text.from_scalar(c)
+        assert check("fix: remove $han") is .Some(_)
+        assert check("feat: add demo\n\nBody\n$han") is .Some(_)
+    }
+}

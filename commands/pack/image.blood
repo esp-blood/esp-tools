@@ -1,0 +1,153 @@
+namespace pack
+
+priv struct Segment {
+    address: u64
+    data: std.bytes.Bytes
+}
+
+// Read only inside the bounds-checked ELF header and section table. Widen
+// before arithmetic so even invalid ELF32 offsets cannot wrap at 32 bits.
+priv fn half(elf: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(elf, at).to_u64()
+}
+
+priv fn word(elf: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(elf, at).to_u64()
+}
+
+// ESP-IDF v6.0.2 soc/esp32s3/include/soc/soc.h and bootloader.memory.ld.in.
+// Keep RAM within the two bus views of usable SRAM, excluding ROM buffers.
+priv fn physical(address: u64, size: u64) -> u64 fails { Invalid } {
+    let base = if address >= 0x40378000 { address - 0x6f0000 } else { address }
+    if base < 0x3fc88000 || base + size > 0x3fcd7e00 || address % 4 != 0 {
+        fail Invalid { reason: "unaligned or out-of-range RAM section" }
+    }
+    base
+}
+
+priv fn append_section(mut segments: Vec<Segment>, address: u64, data: [u8]) fails { Invalid } {
+    let padded = (data.len() + 3) / 4 * 4
+    let start = physical(address, padded)?
+    for seg in segments {
+        let other = physical(seg.address, seg.data.len())?
+        if start < other + seg.data.len() && other < start + padded {
+            fail Invalid { reason: "overlapping RAM sections" }
+        }
+    }
+
+    // esptool v5.7.0 bin_image.py merges adjacent sections in ELF order
+    // after word padding. Gaps, including BSS, do not go into the image.
+    let n = segments.len()
+    if n == 0 || segments[n - 1].address + segments[n - 1].data.len() != address {
+        if n == 16 { fail Invalid { reason: "more than 16 ROM segments" } }
+        segments.push(Segment { address, data: std.bytes.Bytes.new() })
+    }
+    let last = segments.len() - 1
+    let end = segments[last].data.len() + padded
+    segments[last].data.push_bytes(data)
+    segments[last].data.resize(end, 0)
+}
+
+// System V ABI, ELF32 program headers. Only static RAM loads are supported.
+// Reject writable code even when the corresponding section still looks safe.
+priv fn check_program(elf: [u8], entry: u64) fails { Invalid } {
+    let offset = word(elf, 28)
+    let count = half(elf, 44)
+    if half(elf, 42) != 32 || count == 0 || offset + 32 * count > elf.len() {
+        fail Invalid { reason: "invalid ELF program header table" }
+    }
+    let found = false
+    for i in 0..count {
+        let at = offset + 32 * i
+        let kind = word(elf, at)
+        if kind == 2 || kind == 3 || kind == 7 {
+            fail Invalid { reason: "dynamic loading and TLS are unsupported" }
+        }
+        if kind != 1 { continue }
+        let address = word(elf, at + 8)
+        let size = word(elf, at + 16)
+        let memory = word(elf, at + 20)
+        let mode = word(elf, at + 24)
+        if address != word(elf, at + 12) || size > memory ||
+            word(elf, at + 4) + size > elf.len() || (mode & 3) == 3 {
+            fail Invalid { reason: "invalid ELF load segment" }
+        }
+        if memory > 0 { let _ = physical(address, memory)? }
+        if (mode & 1) != 0 && address <= entry && entry < address + size { found = true }
+    }
+    if !found { fail Invalid { reason: "entry outside executable PT_LOAD" } }
+}
+
+// ELF32 little-endian ET_EXEC, EM_XTENSA. The independent verify command
+// also checks section coverage, symbols, BSS, stack and the startup layout.
+priv fn load_elf(elf: [u8]) -> (u32, Vec<Segment>) fails { Invalid } {
+    if elf.len() < 52 || elf[..7] != b"\x7fELF\x01\x01\x01" ||
+        half(elf, 16) != 2 || half(elf, 18) != 94 || word(elf, 20) != 1 ||
+        half(elf, 40) != 52 || half(elf, 46) != 40 {
+        fail Invalid { reason: "expected a 32-bit little-endian Xtensa executable" }
+    }
+    let entry = word(elf, 24)
+    check_program(elf, entry)?
+    let table = word(elf, 32)
+    let count = half(elf, 48)
+    if table + 40 * count > elf.len() {
+        fail Invalid { reason: "truncated ELF section table" }
+    }
+    let segments = Vec.new<Segment>()
+    let found = false
+    for i in 0..count {
+        let at = table + 40 * i
+        let kind = word(elf, at + 4)
+        let flags = word(elf, at + 8)
+        let address = word(elf, at + 12)
+        let offset = word(elf, at + 16)
+        let size = word(elf, at + 20)
+        if (flags & 0x400) != 0 { fail Invalid { reason: "TLS section present" } }
+        if (flags & 2) == 0 || size == 0 || kind == 8 { continue }
+        if kind != 1 || offset + size > elf.len() {
+            fail Invalid { reason: "unsupported or truncated loadable section" }
+        }
+        if (flags & 4) != 0 {
+            if address < 0x40378000 { fail Invalid { reason: "code outside IRAM" } }
+            if address <= entry && entry < address + size { found = true }
+        }
+        append_section(mut segments, address, elf[offset..offset + size])?
+    }
+    if !found { fail Invalid { reason: "entry outside executable code" } }
+    segments.sort_by_key { seg => seg.address }
+    (entry.to_u32(), segments)
+}
+
+priv fn pack_image(elf: [u8], profile: Profile) -> Vec<u8> fails { Invalid } {
+    let (entry, segments) = load_elf(elf)?
+    // ESP-IDF v6.0.2 components/bootloader_support/include/esp_app_format.h.
+    // DIO, default SPI pins, S3 chip ID, full revision bounds, SHA-256 present.
+    let image = std.bytes.Bytes.new()
+    image.push_bytes([0xe9, segments.len().to_u8(), 2, profile.size_freq])
+    image.push_u32_le(entry)
+    image.push_u32_le(0xee)
+    image.push_u16_le(9)
+    image.push_byte(0)
+    image.push_u16_le(profile.minimum)
+    image.push_u16_le(profile.maximum)
+    image.push_u32_le(0)
+    image.push_byte(1)
+
+    // esptool v5.7.0 ESP32FirmwareImage.save: only payload bytes take
+    // part in the XOR. The digest includes the header, padding and XOR.
+    let checksum: u8 = 0xef
+    for seg in segments {
+        image.push_u32_le(seg.address.to_u32())
+        image.push_u32_le(seg.data.len().to_u32())
+        image.push_bytes(seg.data)
+        for byte in seg.data.view_of() { checksum = checksum ^ byte }
+    }
+    image.resize(image.len() | 15, 0)
+    image.push_byte(checksum)
+    if image.len() + 32 > profile.max_bytes {
+        fail Invalid { reason: "image exceeds profile size limit" }
+    }
+    let digest = std.crypto.sha256(image)
+    image.push_bytes(digest)
+    image.into_vec()
+}

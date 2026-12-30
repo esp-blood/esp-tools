@@ -1,0 +1,66 @@
+namespace qemu
+
+test "one SPI boot, exact entry and contiguous final UART transcript" {
+    let rom = "ESP-ROM:esp32s3-test\r\n(SPI_FLASH_BOOT)\r\n"
+    let entry = "entry 0x40378470\r\n"
+    let marker = "A\r\nB\r\n"
+    let valid = "$rom$entry$marker"
+    assert boot_ok(valid, 0x40378470, marker)
+    assert !boot_ok(valid, 0x40378474, marker)
+    assert !boot_ok(valid, 0x40378470, "A\r\n")
+    assert !boot_ok("ESP-ROM:esp32s3-$entry$marker", 0x40378470, marker)
+    assert !boot_ok("$rom$valid", 0x40378470, marker)
+    assert !boot_ok("$rom$entry$entry$marker", 0x40378470, marker)
+    assert !boot_ok("$rom$entry$marker$marker", 0x40378470, marker)
+    assert !boot_ok("$rom${entry}extra$marker", 0x40378470, marker)
+    assert !boot_ok("${valid}extra", 0x40378470, marker)
+    assert boot_ok("$rom$entry", 0x40378470, "")
+}
+
+test "CPU0 must own the PC, even with another CPU in the monitor" {
+    assert cpu_pc("CPU#1\r\nPC=00000000\r\nCPU#0\r\nPC=403785aB\r\n")? == 0x403785ab
+    assert (try cpu_pc("CPU#1 PC=403785ab")) is .Err(_)
+    assert (try cpu_pc("CPU#0 EPC=403785ab")) is .Err(_)
+    assert (try cpu_pc("CPU#0 PC=nothex")) is .Err(_)
+}
+
+test "status probe is exactly three words at the ELF state address" {
+    let text = "CPU#0\r\n000000003fca8000: 0x00000003 0x00000001 0xfffffff3\r\n"
+    let status = status_words(text, 0x3fca8000)?
+    assert status[0] == 3 && status[1] == 1 && status[2] == 4294967283
+    assert (try status_words(text, 0x3fca8004)) is .Err(_)
+    assert (try status_words("3fca8000: 0x01 0x02", 0x3fca8000)) is .Err(_)
+}
+
+test "only aligned CPU0 stack ranges are sent to the monitor" {
+    assert stack_base(0x3fcc8000, 512)? == 0x3fcc7800
+    assert stack_base(0x3fcc8000, 4096)? == 0x3fcc4000
+    assert (try stack_base(0x3fcc8000, 4097)) is .Err(_)
+    assert (try stack_base(0x3fcc8000, 0)) is .Err(_)
+    assert (try stack_base(0x3fcc7fff, 1)) is .Err(_)
+    assert (try stack_base(0x3fcc8004, 1)) is .Err(_)
+    assert (try stack_base(0, 1)) is .Err(_)
+}
+
+test "UART markers gain exactly one final CRLF, faults wait for ROM entry" {
+    assert parse(["a.elf", "a.bin"])?.marker == "ESP-BLOOD S3 OK\r\n"
+    let probe = parse(["a.elf", "a.bin", "--expect", "A\r\nA\r\nB"])?
+    assert probe.marker == "A\r\nA\r\nB\r\n"
+    assert parse(["a.elf", "a.bin", "--expect", "X\r\n"])?.marker == "X\r\n"
+    let fault = parse(["a.elf", "a.bin", "--symbol", "__failed", "--state", "3", "--result", "4294967283"])?
+    assert fault.marker == "" && fault.state == .Some(3) && fault.result == .Some(0xfffffff3)
+    assert (try parse(["a.elf", "a.bin", "--result", "4294967296"])) is .Err(_)
+    assert (try parse(["a.elf", "a.bin", "--stack", "10"])) is .Err(_)
+    assert (try parse(["a.elf", "a.bin", "--pc"])) is .Err(_)
+}
+
+test "ELF symbol type, address and status value must match independently" {
+    let table = "4037843c T _start\n40378534 t __returned\n3fca8008 B __rt_result\n3fca800c D after\n"
+    assert address(table, "_start", true)? == 0x4037843c
+    assert (try address(table, "__returned", true)) is .Err(_)
+    assert (try address(table, "__rt_result", true)) is .Err(_)
+    let words: [u64; 3] = [3, 0, 0xfffffff3]
+    check_word(table, 0x3fca8000, words, "__rt_result", 0xfffffff3)?
+    assert (try check_word(table, 0x3fca8000, words, "__rt_result", 3)) is .Err(_)
+    assert (try check_word(table, 0x3fca8000, words, "after", 0)) is .Err(_)
+}

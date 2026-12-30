@@ -1,0 +1,44 @@
+namespace stage
+
+test "strip exports without detaching documentation or changing ordinary function bodies" {
+    let f = "pub fn read() -> u32 needs { Mmio } { Mmio.load(4u32) }\n"
+    assert host_source("/// Read a value.\n@export(\"gpio_read\")\n$f")? == "/// Read a value.\n$f"
+    assert host_source("@export(\"gpio_read\") $f")? == f
+    let comment = "// @export(\"example\")\n"
+    assert host_source(comment)? == comment
+}
+
+test "service signatures survive and private helpers stay private" {
+    let service = "pub extern service Mmio {\n    priv fn load(address: u32) -> u32 = \"load32\"\n    priv fn store(address: u32, value: u32) = \"store32\"\n}\n"
+    let helper = "priv fn value() -> i32 { 1 }\n"
+    assert host_source("$service$helper")? == "pub service Mmio {\n    fn load(address: u32) -> u32\n    fn store(address: u32, value: u32)\n}\n$helper"
+}
+
+test "drop the native entry anchor and keep boot callable" {
+    let boot = "@c_fn(\"blood_main\", signal_safe: true)\npub fn boot() -> i32 { 0 }\n"
+    let roots = "extern service Roots {\n    @c_symbol(\"blood_main\") fn boot() -> std.ffi.CFn<fn() -> i32>\n}\n"
+    let anchor = "@export(\"watcher_anchor\")\npub fn anchor() -> u64 needs { Roots } { Roots.boot().raw() }\n"
+    assert host_source("$boot$roots$anchor")? == "pub fn boot() -> i32 { 0 }\n"
+}
+
+test "stage only explicitly selected test files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("stage")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let source = "$root/src"
+        std.sys.Fs.create_dir(source)?
+        std.sys.write_text("$source/package.blood", "Package { name: \"probe\", caps: [], ffi: Ffi { symbols: [] } }")?
+        std.sys.write_text("$source/probe.blood", "namespace probe\n")?
+        std.sys.write_text("$source/gpio_tests.blood", "obsolete")?
+        std.sys.write_text("$source/legacy_test.blood", "obsolete")?
+        std.sys.write_text("$root/gpio.blood", "selected")?
+        std.sys.write_text("$root/trace.blood", "support")?
+        let dest = "$root/output"
+        run([source.clone(), dest.clone(), "--tests", "$root/gpio.blood", "$root/trace.blood"])?
+        assert std.sys.Fs.list(dest)?.len() == 4
+        assert std.sys.Fs.read_text("$dest/package.blood")? == "Package { name: \"probe\", caps: [] }\n"
+        assert std.sys.Fs.read_text("$dest/gpio_tests.blood")? == "selected"
+        assert std.sys.Fs.read_text("$dest/trace_tests.blood")? == "support"
+    }
+}

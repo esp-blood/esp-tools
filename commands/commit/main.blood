@@ -1,0 +1,98 @@
+namespace commit
+
+priv fn valid_scope(scope: str) -> bool {
+    if scope == "" { return false }
+    for i in 0..scope.len() {
+        let b = scope.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { continue }
+        if i == 0 || !(b == '.' || b == '/' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_type(kind: str) -> bool {
+    match kind {
+        "build" | "chore" | "ci" | "docs" | "feat" | "fix" | "perf" | "refactor" | "revert" | "style" | "test" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_subject(subject: str) -> bool {
+    if subject.char_count() > 72 || subject.ends_with(".") { return false }
+    let title = subject.split_once(": ") catch { std.NotFound {} => return false }
+    if title.after == "" || !std.text.is_ascii_lower(title.after.byte(0)) { return false }
+    let prefix = title.before.strip_suffix("!") ?? title.before.clone()
+    if !prefix.ends_with(")") { return valid_type(prefix) }
+    let scoped = prefix.split_once("(") catch { std.NotFound {} => return false }
+    valid_type(scoped.before) && valid_scope(scoped.after[..scoped.after.len() - 1])
+}
+
+// Keep the original splitlines behavior, including CR-only and Unicode separators.
+priv fn next_line(message: str, mut at: u64) -> view str {
+    let start = at
+    while at < message.len() {
+        let end = at
+        let decoded = std.text.decode_char(message, at)
+        let c = decoded.c
+        at = at + decoded.len
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            if c == 13 && at < message.len() && message.byte(at) == '\n' { at = at + 1 }
+            return message[start..end]
+        }
+    }
+    message[start..]
+}
+
+priv fn blank(line: str) -> bool {
+    for c in line.chars() {
+        if c != 31 && !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+// Reviewers check English and imperative mood. Automate the same Han ranges as before.
+priv fn has_han(line: str) -> bool {
+    for c in line.chars() {
+        if (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff)
+            || (c >= 0x20000 && c <= 0x323af) { return true }
+    }
+    false
+}
+
+priv fn check(message: str) -> Option<str> {
+    let format = "Use type(scope): imperative subject (72 characters max), then a blank line."
+    let at: u64 = 0
+    let count: u64 = 0
+    let han = false
+    while at < message.len() {
+        let line = next_line(message, mut at)
+        if line.starts_with("#") { continue }
+        if (count == 0 && !valid_subject(line)) || (count == 1 && !blank(line)) {
+            return .Some(format)
+        }
+        han = han || has_han(line)
+        count = count + 1
+    }
+    if count == 0 { return .Some(format) }
+    if han { return .Some("Use English throughout the commit message.") }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: esp commit MESSAGE_FILE")
+        return 2
+    }
+    let message = std.sys.Fs.read_text(args[0]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Cannot read a UTF-8 commit message from ${args[0]}.")
+            return 1
+        }
+    }
+    if check(message) is .Some(error) {
+        std.sys.Stdio.eprintln(error)
+        return 1
+    }
+    0
+}

@@ -1,0 +1,57 @@
+namespace verify
+
+// ESP-IDF v6.0.2 components/bootloader_support/include/esp_app_format.h
+// and esptool v5.7.0 ESP32-S3 firmware image format.
+priv fn verify_pair(elf: [u8], image: [u8], profile: Profile) -> u64 fails { Invalid } {
+    let layout = read_elf(elf, profile.strict)?
+    require(image.len() >= 24 && image[0] == 0xe9, "invalid ESP header")?
+    let count = image[1].to_u64()
+    require(count >= 1 && count <= 16, "invalid ESP segment count")?
+    require(image.len() <= profile.limit, "image exceeds profile size limit")?
+    require(!profile.strict || count == 2, "expected two esp-rt RAM segments")?
+    require(image[2] == 2 && image[3].to_u64() == profile.flash, "unexpected flash profile")?
+    require(word(image, 4) == layout.entry, "image entry differs from ELF")?
+    require(word(image, 8) == 0xee && half(image, 12) == 9 && image[14] == 0 &&
+            half(image, 15) == profile.minimum && half(image, 17) == profile.maximum &&
+            word(image, 19) == 0 && image[23] == 1,
+            "expected S3 header, default SPI pins, revision bounds and digest")?
+
+    let cursor = 24u64
+    let checksum = 0xefu8
+    for _ in 0..count {
+        require(cursor + 8 <= image.len(), "truncated ROM segment header")?
+        let address = word(image, cursor)
+        let size = word(image, cursor + 4)
+        cursor += 8
+        let stop = cursor + size
+        let _ = physical(address, size)?
+        require(size % 4 == 0 && stop <= image.len(), "bad ROM segment length")?
+        // Adjacent sections may be merged. Each section must occur exactly
+        // once at its load address with only its word-alignment zero tail.
+        while cursor < stop {
+            let .Some(chunk) = layout.chunks.remove(address) else {
+                fail Invalid { reason: "unexpected segment at 0x${hex(address)}" }
+            }
+            require(cursor + chunk.padded <= stop, "incomplete ELF section in segment")?
+            let data = image[cursor..cursor + chunk.size]
+            let expected = elf[chunk.offset..chunk.offset + chunk.size]
+            if !(std.bytes.cmp(data, expected) is .Equal) {
+                fail Invalid { reason: "ELF mismatch at 0x${hex(address)}" }
+            }
+            for byte in data { checksum ^= byte }
+            for i in chunk.size..chunk.padded {
+                require(image[cursor + i] == 0, "nonzero ELF section padding")?
+            }
+            cursor += chunk.padded
+            address += chunk.padded
+        }
+    }
+    require(layout.chunks.len() == 0, "missing loadable sections")?
+    let tail = cursor | 15
+    require(image.len() == tail + 33, "bad image size")?
+    for i in cursor..tail { require(image[i] == 0, "bad image padding")? }
+    require(image[tail] == checksum, "invalid image checksum")?
+    let digest = std.crypto.sha256(image[..tail + 1])
+    require(std.bytes.cmp(digest, image[tail + 1..]) is .Equal, "invalid image digest")?
+    layout.entry
+}

@@ -1,0 +1,50 @@
+namespace abi
+
+priv struct Invalid { message: str }
+
+priv fn require(ok: bool, message: str) fails { Invalid } {
+    if !ok { fail Invalid { message: message.clone() } }
+}
+
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let n = args.len()
+    if n >= 7 && args[0] == "stage" {
+        let api = Interface { name: args[5].clone(), prefix: args[6].clone(), imports: args[7..].to_vec() }
+        let _ = stage(args[1], args[2], api, args[3], args[4])?
+    } else if n == 3 && args[0] == "imports" {
+        for name in hal_imports(args[1], args[2])? { std.sys.Stdio.write_out("$name\n")? }
+    } else if n >= 6 && args[0] == "compile" {
+        let constants = n > 6 && args[6] == "--constants"
+        let first: u64 = if constants { 7 } else { 6 }
+        let api = Interface { name: args[3].clone(), prefix: args[4].clone(), imports: args[first..].to_vec() }
+        let exports = compile_bare(args[1], args[2], api, args[5], constants)?
+        std.sys.Stdio.write_out("${args[3]}: ${exports.len()} checked Blood entries\n")?
+    } else if n == 3 && args[0] == "hal" {
+        build_hal(args[1], "${args[1]}/esp-hal/esp32s3", args[2])?
+    } else if n == 3 && args[0] == "probe" {
+        build_probe(args[1], args[2])?
+    } else if n == 3 && args[0] == "test-stage" {
+        test_stage(args[1], args[2])?
+    } else {
+        let usage = "usage: esp abi stage SOURCE DESTDIR HEADER NATIVE_HEADER PACKAGE PREFIX [IMPORT...]"
+        usage.push("\n       esp abi imports SOURCE HAL_HEADER")
+        usage.push("\n       esp abi compile SDK SOURCE PACKAGE PREFIX WORK [--constants] [IMPORT...]")
+        usage.push("\n       esp abi hal SDK OUT")
+        usage.push("\n       esp abi test-stage|probe SDK WORK")
+        fail Invalid { message: move usage }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let args = Vec.new<str>()
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(move arg) }
+        dispatch(args)?
+        0
+    } catch {
+        Invalid { message } => { std.sys.Stdio.eprintln("native ABI: $message"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("native ABI: $path: $kind"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("native ABI: expected UTF-8"); 1 },
+    }
+}

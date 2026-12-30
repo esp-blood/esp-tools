@@ -1,0 +1,63 @@
+namespace abi
+
+priv fn lowercase_hex(value: str) -> bool {
+    let bytes: [u8] = value
+    for b in bytes {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    bytes.len > 0
+}
+
+priv fn is_constant(line: str) -> bool {
+    let words = std.text.split(line, " ")
+    if words.len() != 3 || !lowercase_hex(words[0]) || words[1] != "R" { return false }
+    let prefix = "qconst_val_"
+    let name = words[2]
+    name.len() == prefix.len() + 32 && std.text.starts_with(name, prefix) &&
+        lowercase_hex(name[prefix.len()..])
+}
+
+priv fn decimal(word: str) -> bool {
+    let bytes: [u8] = word
+    for b in bytes { if b < 48 || b > 57 { return false } }
+    bytes.len > 0
+}
+
+// readelf -SW ends each section row with flags, link, info and alignment.
+priv fn has_tls(sections: str) -> bool {
+    for line in std.text.lines(sections) {
+        let fields = std.text.split_whitespace(line)
+        let n = fields.len()
+        if n >= 4 && std.text.contains(fields[n - 4], "T") &&
+            decimal(fields[n - 3]) && decimal(fields[n - 2]) && decimal(fields[n - 1]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn symbols(rows: str, code_only: bool) -> Vec<str> {
+    let names = Vec.new<str>()
+    for line in std.text.lines(rows) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() == 0 { continue }
+        if code_only && (fields.len() != 3 || fields[1] != "T") { continue }
+        let name = fields[fields.len() - 1]
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn check_names(actual: Vec<str>, expected: [str], label: str) fails { Invalid } {
+    let missing = Vec.new<str>()
+    for name in expected {
+        if !actual.contains(name) { missing.push(name.clone()) }
+    }
+    for name in actual {
+        let found = false
+        for item in expected { if item == name { found = true } }
+        if !found { missing.push(name.clone()) }
+    }
+    missing.sort()
+    require(missing.len() == 0, "$label $missing")?
+}

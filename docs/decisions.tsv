@@ -1,0 +1,2 @@
+ts	phase	decision	why	evidence	result
+2026-12-30T15:11:08Z	tools	Isolate host commands from target libraries	Share one implementation across the SDK, BSP and applications	commands/ and bin/esp	33 host unit tests and offline dependency checks passed

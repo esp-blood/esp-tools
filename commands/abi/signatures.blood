@@ -1,0 +1,102 @@
+namespace abi
+
+priv struct Entry {
+    name: str
+    prototype: str
+    signature: str
+}
+
+priv fn identifier(value: str) -> bool {
+    let bytes: [u8] = value
+    if bytes.len == 0 { return false }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if !(b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+             (i != 0 && b >= 48 && b <= 57)) { return false }
+    }
+    true
+}
+
+priv fn scalar(name: str, message: str) -> str fails { Invalid } {
+    if name == "int32_t" { return "i32" }
+    if name == "uint32_t" { return "u32" }
+    fail Invalid { message: message.clone() }
+}
+
+priv fn signature(types: Vec<str>, result: str) -> str {
+    let params = std.text.join(types, ", ")
+    "fn($params) -> $result"
+}
+
+// Parse only fixed-width scalar declarations in the compiler's generated form.
+priv fn parse_header(header: str, prefix: str) -> Vec<Entry> fails { Invalid } {
+    let entries = Vec.new<Entry>()
+    for line in std.text.lines(header) {
+        if !std.text.starts_with(line, "extern ") || !std.text.contains(line, " $prefix") { continue }
+        let message = "unsupported declaration $line"
+        let parts = std.text.split(line, "(")
+        require(parts.len() == 2 && std.text.ends_with(parts[1], ");"), message)?
+        let head = std.text.split(parts[0], " ")
+        require(head.len() == 3 && identifier(head[2]) && std.text.starts_with(head[2], prefix), message)?
+        let result = scalar(head[1], message)?
+        let name = head[2]
+        for entry in entries {
+            require(entry.name != name, "duplicate declaration $name")?
+        }
+        let params = parts[1][0..parts[1].len() - 2].clone()
+        let args = Vec.new<str>()
+        if params != "void" {
+            for param in std.text.split(params, ", ") {
+                let words = std.text.split(param, " ")
+                require(words.len() == 2 && identifier(words[1]), "unsupported parameter $param")?
+                args.push(scalar(words[0], "unsupported parameter $param")?)
+            }
+        }
+        entries.push(Entry { name: name.clone(), prototype: line.clone(), signature: signature(args, result) })
+    }
+    require(entries.len() > 0, "no matching entries")?
+    entries
+}
+
+priv fn collect_imports(source: str, filename: str, entries: Vec<Entry>, mut names: Vec<str>) fails { Invalid } {
+    for fragment in std.text.split(source, "fn ") {
+        let parts = std.text.splitn(fragment, "= \"esp32s3_", 2)
+        if parts.len() != 2 { continue }
+        let rest = std.text.splitn(parts[1], "\"", 2)
+        let name = "esp32s3_${rest[0]}"
+        let error = "HAL signature mismatch for $name in $filename"
+        let head = std.text.split(parts[0], "(")
+        require(rest.len() == 2 && head.len() == 2 && identifier(head[0]), error)?
+        let decl = std.text.split(head[1], ") -> ")
+        require(decl.len() == 2, error)?
+        let args = Vec.new<str>()
+        if std.text.trim(decl[0]) != "" {
+            for param in std.text.split(decl[0], ",") {
+                let words = std.text.split(param, ":")
+                require(words.len() == 2 && identifier(std.text.trim(words[0])), error)?
+                args.push(std.text.trim(words[1]))
+            }
+        }
+        let expected = signature(args, std.text.trim(decl[1]))
+        let found = false
+        for entry in entries {
+            if entry.name == name && entry.signature == expected { found = true }
+        }
+        require(found, error)?
+        if !names.contains(name) { names.push(move name) }
+    }
+}
+
+priv fn hal_imports(source: str, header: str) -> Vec<str> needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let entries = parse_header(std.sys.Fs.read_text(header)?, "esp32s3_")?
+    let names = Vec.new<str>()
+    for file in std.sys.Fs.list(source)? {
+        if std.text.ends_with(file.name, ".blood") {
+            let body = std.sys.Fs.read_text("$source/${file.name}")?
+            collect_imports(body, file.name, entries, mut names)?
+        }
+    }
+    require(names.len() > 0, "expected HAL calls")?
+    names.sort()
+    names
+}

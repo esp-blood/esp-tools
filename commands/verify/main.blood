@@ -1,0 +1,94 @@
+namespace verify
+
+priv struct Invalid { reason: str }
+
+priv fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+@derive(Copy)
+priv struct Profile {
+    flash: u64
+    minimum: u64
+    maximum: u64
+    limit: u64
+    strict: bool
+}
+
+priv const USAGE: str = "usage: esp verify [--self-test] ELF BIN [--profile SIZE_FREQ MIN MAX MAXBYTES]\n       esp verify --elf ELF [--qemu]"
+
+priv fn decimal(value: str) -> u64 fails { Invalid } {
+    for digit in std.bytes.of_str(value) {
+        require(digit >= '0' && digit <= '9', "expected decimal profile values")?
+    }
+    std.num.parse_u64(value) catch {
+        _ => fail Invalid { reason: "invalid decimal profile value" },
+    }
+}
+
+priv fn parse_profile(args: [str]) -> Profile fails { Invalid } {
+    if args.len() == 0 {
+        // Espressif QEMU S3 fixture, DIO 4 MiB at 40 MHz.
+        return Profile { flash: 0x20, minimum: 0, maximum: 65535, limit: std.u64.MAX, strict: false }
+    }
+    require(args.len() == 5 && args[0] == "--profile", USAGE)?
+    let flash = decimal(args[1])?
+    let minimum = decimal(args[2])?
+    let maximum = decimal(args[3])?
+    let limit = decimal(args[4])?
+    require(flash <= 255 && minimum <= maximum && maximum <= 65535 && limit > 0,
+            "invalid flash profile or revision bounds")?
+    Profile { flash, minimum, maximum, limit, strict: true }
+}
+
+priv fn hex(address: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(address, 8, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    require(args.len() >= 2, USAGE)?
+    if args[0] == "--elf" {
+        require(args.len() == 2 || (args.len() == 3 && args[2] == "--qemu"), USAGE)?
+        let elf = std.sys.Fs.read(args[1])?
+        let layout = read_elf(elf, args.len() == 2)?
+        std.sys.Stdio.write_out("S3 ELF layout verified, entry 0x${hex(layout.entry)}\n")?
+        return
+    }
+    let test_pair = args[0] == "--self-test"
+    let first: u64 = if test_pair { 1 } else { 0 }
+    require(args.len() >= first + 2, USAGE)?
+    let profile = parse_profile(args[first + 2..])?
+    let elf = std.sys.Fs.read(args[first])?
+    let image = std.sys.Fs.read(args[first + 1])?
+    let entry = verify_pair(elf, image, profile)?
+    std.sys.Stdio.write_out("S3 ROM image matches ELF, entry 0x${hex(entry)}, ${image[1]} RAM segments, ${image.len()} bytes\n")?
+    if test_pair {
+        rejection_tests(elf, image, profile)?
+        std.sys.Stdio.write_out("ROM image and ELF rejection checks passed\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out("$USAGE\n\nVerify an S3 ROM image against its ELF. Default image profile is QEMU.\n")?
+        std.sys.Stdio.write_out("Use decimal profile values for strict esp-rt checks. ELF-only checks are strict unless --qemu is given.\n")?
+        std.sys.Stdio.write_out("--self-test also checks rejection of corrupted copies in memory.\n")?
+        return 0
+    }
+    try {
+        run(args)?
+        0
+    } catch {
+        Invalid { reason } => {
+            std.sys.Stdio.eprintln("ROM verification failed: $reason")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("ROM verification failed: $path ($kind)")
+            1
+        },
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "deps"
+    entry: "deps.main"
+    caps: [.Fs, .Env, .Process, .Stdio]
+}

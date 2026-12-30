@@ -1,0 +1,47 @@
+namespace verify
+
+priv fn reject(elf: [u8], image: [u8], profile: Profile, label: str) fails { Invalid } {
+    if (try verify_pair(elf, image, profile)) is .Ok(_) {
+        fail Invalid { reason: "accepted incorrect $label" }
+    }
+}
+
+// Exercise the caller's verified ELF and image entirely in memory. Recompute
+// the digest (and the changed payload's checksum) so each guard stands alone.
+priv fn rejection_tests(elf: Vec<u8>, image: Vec<u8>, profile: Profile) fails { Invalid } {
+    let end = image.len() - 32
+    for at in [0u64, 1, 2, 3, 4, 8, 9, 12, 15, 17, 19, 23, 24, 28, 32, end - 1] {
+        let bad = image.clone()
+        bad[at] ^= 1
+        if at == 32 { bad[end - 1] ^= 1 }
+        let hash = std.crypto.sha256(bad[..end])
+        bad.copy_from_slice(end, hash, 0, 32)
+        reject(elf, bad, profile, "image byte $at")?
+    }
+    let last = image.len() - 1
+    let digest = image.clone()
+    digest[last] ^= 1
+    reject(elf, digest, profile, "digest")?
+    reject(elf, image[..last], profile, "truncation")?
+    let extra = image.clone()
+    extra.push(0)
+    reject(elf, extra, profile, "trailing byte")?
+
+    reject(elf[..24], image, profile, "ELF length")?
+    reject(image, image, profile, "image as ELF")?
+    for at in [18u64, 24] {
+        let bad = elf.clone()
+        bad[at] ^= 1
+        reject(bad, image, profile, "ELF byte $at")?
+    }
+    let ph = word(elf, 28)
+    let tls = elf.clone()
+    tls.put_u32_le(ph, 7)
+    reject(tls, image, profile, "ELF TLS program header")?
+    if profile.strict {
+        let writable = elf.clone()
+        writable.put_u32_le(ph + 24, 7)
+        reject(writable, image, profile, "ELF load permissions")?
+        reject(elf, image, Profile { limit: last, ..profile }, "oversized image")?
+    }
+}

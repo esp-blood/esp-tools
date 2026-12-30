@@ -1,0 +1,136 @@
+namespace deps
+
+priv struct Problem { message: str }
+
+priv fn read_pin(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Problem { message: "invalid text in $path" },
+        _ => ?
+    }
+    let pin = std.text.strip_suffix(raw, "\n") ?? raw.clone()
+    if pin.len != 40 {
+        fail Problem { message: "expected a full lowercase Git commit in $path" }
+    }
+    for i in 0..pin.len {
+        let c = pin.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+            fail Problem { message: "expected a full lowercase Git commit in $path" }
+        }
+    }
+    pin
+}
+
+priv fn checked(cmd: std.sys.Command) -> str needs { std.sys.Process }
+    fails { Problem, std.sys.IoError } {
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        fail Problem { message: "subprocess failed (${result.status}): ${result.stderr}" }
+    }
+    result.stdout
+}
+
+priv fn offline_git(repo: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE",
+              "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "git", "--no-replace-objects", "-C", repo.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+priv fn git(repo: str, args: [str]) -> str needs { std.sys.Process }
+    fails { Problem, std.sys.IoError } {
+    let cmd = offline_git(repo)
+    for a in args { std.sys.arg(mut cmd, a) }
+    checked(cmd)?
+}
+
+// Restrict archives to regular Git blobs. Even an unused symlink or gitlink
+// makes the input unsuitable as a standalone, self-contained SDK.
+priv fn check_tree(entries: str) fails { Problem } {
+    for entry in std.text.split(entries, "\0") {
+        if entry.len == 0 { continue }
+        if !std.text.starts_with(entry, "100644 blob ") && !std.text.starts_with(entry, "100755 blob ") {
+            fail Problem { message: "unsafe Git entry (expected a regular file)" }
+        }
+        let tab = std.bytes.find_byte(entry, 0, entry.len, '\t')
+        if tab == entry.len { fail Problem { message: "malformed Git tree listing" } }
+        for part in std.text.split(entry[tab + 1..].clone(), "/") {
+            if part == "" || part == "." || part == ".." || std.text.contains(part, "\\") {
+                fail Problem { message: "unsafe Git archive path" }
+            }
+        }
+    }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(path) catch {
+        e => std.sys.Stdio.eprintln("esp deps: could not remove incomplete export $path: $e")
+    }
+}
+
+priv fn export_pin(repo: str, pin: str, dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if repo == "" { fail Problem { message: "empty dependency checkout path" } }
+    if std.sys.Fs.exists(dest)? { fail Problem { message: "destination already exists: $dest" } }
+    if git(repo, ["cat-file", "-t", pin.clone()])? != "commit\n" {
+        fail Problem { message: "expected a commit at $pin" }
+    }
+    check_tree(git(repo, ["ls-tree", "-rz", pin.clone()])?)?
+    let temp = std.r#test.TempDir.with_prefix("deps")?
+    defer temp.close()?
+    let archive = temp.join("snapshot.tar")?
+    let _ = git(repo, ["archive", "--format=tar", "--output=$archive", pin.clone()])?
+    std.sys.Fs.create_dir_mode(dest, 448u32)?
+    errdefer discard(dest)
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["-u", "TAR_OPTIONS", "tar", "-xkf", archive, "--no-same-owner",
+              "--no-same-permissions", "-C", dest.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = checked(cmd)?
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    if mode == "test" && std.sys.Env.arg(1) is .None {
+        self_test()?
+        std.sys.Stdio.write_out("Offline SDK and BSP dependency checks passed\n")?
+        return
+    }
+    let output = std.sys.Env.arg(1) ?? ""
+    if (mode != "sdk" && mode != "native") || output == "" || std.sys.Env.arg(2) is .Some {
+        fail Problem { message: "usage: esp deps sdk DEST | native WORK | test" }
+    }
+    let sdk = read_pin("sdk.rev")?
+    let hal = std.sys.Env.var("ESP_BLOOD_ROOT") ?? "../esp-hal"
+    if mode == "native" {
+        let bsp = read_pin("bsp.rev")?
+        let board = std.sys.Env.var("ESP_BLOOD_BSP_ROOT") ?? "../esp-bsp"
+        let sdk_dir = "$output/sdk"
+        let bsp_dir = "$output/bsp"
+        export_pin(hal, sdk, sdk_dir)?
+        errdefer discard(sdk_dir)
+        export_pin(board, bsp, bsp_dir)?
+        errdefer discard(bsp_dir)
+        if read_pin("$bsp_dir/sdk.rev")? != sdk {
+            fail Problem { message: "the BSP and demos must pin the same SDK commit" }
+        }
+        std.sys.Stdio.write_out("SDK $sdk\n")?
+        std.sys.Stdio.write_out("BSP $bsp\n")?
+    } else {
+        export_pin(hal, sdk, output)?
+        std.sys.Stdio.write_out("SDK $sdk\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        run()?
+        0
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln("esp deps: $message"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("esp deps: $path: $kind"); 1 }
+    }
+}

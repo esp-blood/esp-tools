@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export ESP_TOOLS_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+export ESP="$ESP_TOOLS_ROOT/bin/esp"
+case "${1:-}" in
+    -h|--help|'')
+        echo 'Usage: esp {abi|build|commit|deps|pack|qemu|stage|verify} [args...]'
+        echo '       esp run PACKAGE_DIRECTORY [args...]'
+        exit 0 ;;
+    run) shift; package=${1:?expected a Blood package directory} ;;
+    abi|build|commit|deps|pack|qemu|stage|verify) package="$ESP_TOOLS_ROOT/commands/$1" ;;
+    *) echo "esp: unknown command $1" >&2; exit 2 ;;
+esac
+shift
+cache=${ESP_BLOOD_CACHE:-"$HOME/Library/Caches/esp-blood-dev"}
+compiler=${BLOOD:-$(command -v blood || printf '%s' "$cache/blood-host/blood")}
+if ! [[ -x "$compiler" && -f "$compiler" ]]; then
+    echo 'esp: set BLOOD to the host Blood 0.0.27 executable' >&2
+    exit 1
+fi
+export BLOOD="$(cd "$(dirname "$compiler")" && pwd -P)/$(basename "$compiler")"
+export PATH="$(dirname "$BLOOD"):$PATH"
+export BLOOD_OFFLINE=1 BLOOD_JOBS="${BLOOD_JOBS:-2}"
+if [[ -d "$(dirname "$BLOOD")/std-store" ]]; then
+    export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$(dirname "$BLOOD")/std-store}"
+fi
+version=$("$BLOOD" --version)
+[[ "$version" == 'blood 0.0.27 '* ]] || { echo "esp: expected host Blood 0.0.27, found $version" >&2; exit 1; }
+package=$(cd "$package" && pwd -P)
+name=$(sed -nE 's/.*name:[[:space:]]*"([a-zA-Z_][a-zA-Z_0-9]*)".*/\1/p' "$package/package.blood")
+[[ "$name" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || { echo "esp: invalid package name at $package" >&2; exit 1; }
+if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
+key=$(
+    cd "$package"
+    { uname -sm; echo "$version"; find . -type f -name '*.blood' -print0 | xargs -0 "${digest[@]}" | LC_ALL=C sort; } |
+        "${digest[@]}" | cut -d' ' -f1
+)
+bin="${ESP_TOOLS_CACHE:-$cache/esp-tools}"
+mkdir -p "$bin"
+bin=$(cd "$bin" && pwd -P)
+command="$bin/$name-$key"
+if [[ ! -x "$command" ]]; then
+    tmp=$(mktemp -d "$bin/.build.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    (cd "$package" && BLOOD_CACHE_DIR="$tmp/cache" "$BLOOD" build --db "$tmp/db" -o "$tmp/go" "$name.main") >&2
+    mv -f "$tmp/go" "$command"
+    rm -rf "$tmp"
+    trap - EXIT
+fi
+exec "$command" "$@"

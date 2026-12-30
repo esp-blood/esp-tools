@@ -1,0 +1,4 @@
+Package {
+    name: "qemu"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+}

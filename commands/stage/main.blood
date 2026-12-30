@@ -1,0 +1,96 @@
+namespace stage
+
+priv struct Invalid { message: str }
+
+priv fn manifest(body: str) -> str fails { Invalid } {
+    let name = std.text.splitn(body, "name: \"", 2)
+    if name.len() == 2 {
+        let parts = std.text.splitn(name[1], "\"", 2)
+        if parts.len() == 2 && parts[0] != "" {
+            return "Package { name: \"${parts[0]}\", caps: [] }\n"
+        }
+    }
+    fail Invalid { message: "missing package name in package.blood" }
+}
+
+// Native packages use one service method or export annotation per line.
+// Keep the actual driver functions, including their attached documentation.
+priv fn host_source(body: str) -> str fails { Invalid } {
+    let result = ""
+    let external = false
+    let roots = false
+    for raw in std.text.lines(body) {
+        let line = std.text.trim(raw)
+        if line == "extern service Roots {" { roots = true }
+        if roots {
+            if line == "}" { roots = false }
+            continue
+        }
+        if std.text.starts_with(line, "pub fn anchor(") && std.text.contains(line, "Roots.") { continue }
+        if std.text.starts_with(line, "@export(") || std.text.starts_with(line, "@c_fn(") {
+            let tail = std.text.splitn(line, ")", 2)
+            if tail.len() != 2 { fail Invalid { message: "invalid annotation: $line" } }
+            let decl = std.text.trim(tail[1])
+            if decl != "" { result.push("$decl\n") }
+            continue
+        }
+        if std.text.starts_with(line, "extern service ") || std.text.starts_with(line, "pub extern service ") {
+            external = true
+            result.push(std.text.replace(raw, "extern service ", "service "))
+        } else if external && (std.text.starts_with(line, "priv fn ") || std.text.starts_with(line, "fn ")) {
+            let signature = std.text.splitn(raw, " = \"", 2)
+            result.push(std.text.replace(signature[0], "priv fn ", "fn "))
+        } else {
+            if line == "}" { external = false }
+            result.push(raw)
+        }
+        result.push("\n")
+    }
+    if external || roots { fail Invalid { message: "unterminated external service" } }
+    result
+}
+
+priv fn test_name(path: str) -> str fails { Invalid } {
+    let parts = std.text.split(path, "/")
+    let base = std.text.strip_suffix(parts[parts.len() - 1], ".blood") ?? ""
+    if base == "" { fail Invalid { message: "expected a Blood test file: $path" } }
+    "${base}_tests.blood"
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    if args.len() < 2 || (args.len() > 2 && (args[2] != "--tests" || args.len() == 3)) {
+        fail Invalid { message: "usage: esp stage SOURCE DEST [--tests FILE ...]" }
+    }
+    let source = args[0]
+    let dest = args[1]
+    let package_text = manifest(std.sys.Fs.read_text("$source/package.blood")?)?
+    if !std.sys.Fs.exists(dest)? { std.sys.Fs.create_dir(dest)? }
+    if std.sys.Fs.list(dest)?.len() != 0 { fail Invalid { message: "expected an empty destination: $dest" } }
+    std.sys.write_text("$dest/package.blood", package_text)?
+    for file in std.sys.Fs.list(source)? {
+        let name = file.name
+        if !std.text.ends_with(name, ".blood") || name == "package.blood"
+            || std.text.ends_with(name, "_tests.blood") || std.text.ends_with(name, "_test.blood") { continue }
+        let body = std.sys.Fs.read_text("$source/$name")?
+        std.sys.write_text("$dest/$name", host_source(body)?)?
+    }
+    for i in 3..args.len() {
+        let path = args[i]
+        let name = test_name(path)?
+        if std.sys.Fs.exists("$dest/$name")? { fail Invalid { message: "duplicate test file: $name" } }
+        std.sys.write_text("$dest/$name", std.sys.Fs.read_text(path)?)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let error = try {
+        run(std.os.args())?
+        return 0
+    } catch {
+        Invalid { message } => message,
+        std.sys.IoError { path, kind } => "$path: $kind",
+        std.Malformed { .. } => "expected UTF-8 source",
+    }
+    std.sys.Stdio.eprintln("stage: $error")
+    1
+}

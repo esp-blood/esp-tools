@@ -1,0 +1,124 @@
+namespace abi
+
+priv const GCC: str = "xtensa-esp32s3-elf-gcc"
+priv const NM: str = "xtensa-esp-elf-nm"
+priv const READELF: str = "xtensa-esp-elf-readelf"
+
+priv fn inspect(program: str, args: [str]) -> str needs { std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    let command = std.sys.command(program)
+    for arg in args { std.sys.arg(mut command, arg) }
+    let result = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => {
+            fail Invalid { message: "$program failed (${output.status})\n${output.stdout}${output.stderr}" }
+        },
+        _ => ?,
+    }
+    if result.stderr != "" { std.sys.Stdio.eprintln(result.stderr) }
+    result.stdout
+}
+
+priv fn run(program: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let output = inspect(program, args)?
+    if output != "" { std.sys.Stdio.write_out(output)? }
+}
+
+priv fn copy_file(source: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(dest, std.sys.Fs.read(source)?)?
+}
+
+priv fn link_roots(input: str, dest: str, flags: [str], exports: Vec<str>)
+    needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let args = Vec.new<str>()
+    args.push("-nostdlib")
+    for flag in flags { args.push(flag.clone()) }
+    for name in exports { args.push("-Wl,-u,$name") }
+    args.push(input.clone())
+    args.push("-o")
+    args.push(dest.clone())
+    run(GCC, args)?
+}
+
+priv fn localize(live: str, artifact: str, package_name: str, constants: bool)
+    needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    // LLVM can retain non-inlined helpers as global. Keep runtime, TLS and
+    // external symbols visible so the checks on the object still see them.
+    let args = Vec.new<str>()
+    args.push("--strip-unneeded")
+    args.push("--wildcard")
+    args.push("--localize-symbol=blood$$${package_name}_$package_name.*")
+    if constants {
+        let rows = inspect(NM, ["-g", "--defined-only", live.clone()])?
+        for line in std.text.lines(rows) {
+            if is_constant(line) {
+                let name = std.text.split(line, " ")[2].clone()
+                args.push("--localize-symbol=$name")
+            }
+        }
+    }
+    args.push(live.clone())
+    args.push(artifact.clone())
+    run("xtensa-esp-elf-objcopy", args)?
+}
+
+priv fn compile_bare(sdk: str, source: str, api: Interface, work: str, constants: bool) -> Vec<str>
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let package_name = api.name
+    require(identifier(package_name), "invalid Blood package")?
+    let builder = "$sdk/tools/build-library.sh"
+    let original = "$work/source"
+    std.sys.Fs.make_dir_all(work)?
+    std.sys.Fs.create_dir(original)?
+    // The regular and bare compiler passes share a single source snapshot.
+    for file in std.sys.Fs.list(source)? {
+        if std.text.ends_with(file.name, ".blood") {
+            copy_file("$source/${file.name}", "$original/${file.name}")?
+        }
+    }
+    run(builder, ["esp32s3", package_name.clone(), original.clone(), "$work/regular"])?
+    let exports = stage(original, "$work/src", api, "$work/regular/$package_name.h", "$work/$package_name.h")?
+    run(builder, ["esp32s3", package_name.clone(), "$work/src", "$work/bare"])?
+    let artifact = "$work/$package_name.o"
+    link_roots("$work/bare/lib$package_name.a", "$work/live.o", ["-r", "-Wl,--gc-sections"], exports)?
+    localize("$work/live.o", artifact, package_name, constants)?
+    let undefined = inspect(NM, ["-u", artifact.clone()])?
+    check_names(symbols(undefined, false), api.imports, "$package_name import mismatch")?
+    let defined = inspect(NM, ["-g", "--defined-only", artifact.clone()])?
+    check_names(symbols(defined, false), exports, "$package_name export mismatch")?
+    require(!has_tls(inspect(READELF, ["-SW", artifact.clone()])?), "TLS in $package_name")?
+    exports
+}
+
+priv fn build_hal(sdk: str, source: str, out: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(out)?
+    require(std.sys.Fs.list(out)?.len() == 0, "expected an empty output directory")?
+    let work = "$out/.build"
+    std.sys.Fs.create_dir_mode(work, 448)?
+    defer std.sys.Fs.remove_tree(work)?
+    let archive = "$work/libesp32s3_hal.a"
+    let api = hal_interface()
+    let exports = compile_bare(sdk, source, api, work, false)?
+    run(GCC, ["-c", "$source/mmio.S", "-o", "$work/mmio.o"])?
+    run("xtensa-esp-elf-ar", ["rcs", archive.clone(), "$work/esp32s3_hal.o", "$work/mmio.o"])?
+    link_roots(archive, "$work/check.o", ["-r"], exports)?
+    let expected = exports.clone()
+    for name in api.imports { expected.push(name.clone()) }
+    let actual = symbols(inspect(NM, ["-g", "$work/check.o"])?, true)
+    check_names(actual, expected, "missing or unexpected HAL code symbols")?
+    let imports = std.text.trim(inspect(NM, ["-u", "$work/check.o"])?)
+    require(imports == "", "runtime import\n$imports")?
+    require(!has_tls(inspect(READELF, ["-SW", "$work/check.o"])?), "TLS dependency")?
+
+    // A relocatable object alone cannot demonstrate a closed link.
+    link_roots(archive, "$work/check.elf", ["-Wl,-e,${exports[0]}"], exports)?
+    require(std.text.trim(inspect(NM, ["-u", "$work/check.elf"])?) == "", "unresolved ELF symbol")?
+    let segments = inspect(READELF, ["-lW", "$work/check.elf"])?
+    for line in std.text.lines(segments) {
+        let fields = std.text.split_whitespace(line)
+        require(fields.len() == 0 || fields[0] != "TLS", "unexpected TLS segment")?
+    }
+    std.sys.Fs.rename(archive, "$out/libesp32s3_hal.a")?
+    std.sys.Fs.rename("$work/esp32s3_hal.h", "$out/esp32s3_hal.h")?
+    std.sys.Stdio.write_out("Native HAL: ${exports.len()} entries, no TLS or runtime imports\n")?
+}

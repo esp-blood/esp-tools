@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_JOBS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.27
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -qfsSL --proto '=https' --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz \
+            -o blood.tar.gz
+          echo 'cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  blood.tar.gz' | sha256sum --check -
+          mkdir blood-host
+          tar -xzf blood.tar.gz -C blood-host
+          echo "$RUNNER_TEMP/blood-host" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+      - name: Build and test the commands
+        run: |
+          bash -n bin/esp
+          for name in abi build commit pack qemu stage verify; do
+            (
+              cd "commands/$name"
+              blood test --db "$RUNNER_TEMP/$name-db" --no-color
+              blood build --db "$RUNNER_TEMP/$name-db" -o "$RUNNER_TEMP/$name" "$name.main"
+            )
+          done
+      - name: Test the launcher and local dependency exports
+        env:
+          ESP_TOOLS_CACHE: ${{ runner.temp }}/esp-tools
+        run: bin/esp deps test

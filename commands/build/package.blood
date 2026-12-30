@@ -1,0 +1,5 @@
+Package {
+    name: "build"
+    entry: "build.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

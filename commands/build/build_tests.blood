@@ -1,0 +1,77 @@
+namespace build
+
+test "staged service link preserves the startup, wrapper, library and board order" {
+    let options = parse([
+        "--sdk", "private sdk", "esp32s3", "sample_2", "source", "images",
+        "--with=esp-rtos", "--with", "esp-alloc", "--with", "esp-println",
+        "--with", "esp-alloc", "--reuse", "work", "--script", "extra.ld",
+        "--ldflag", "-Wl,--wrap=blood_main", "--before", "wrapper.o",
+        "--root", "first", "--root", "second", "--insert", "board.o",
+        "--profile", "80", "2", "2", "32767",
+    ])?
+    let cmd = linker(options, "work", "tmp/image.elf")
+    assert cmd.program == "xtensa-esp32s3-elf-gcc"
+    assert cmd.args == [
+        "-nostdlib", "-static", "-Wl,--gc-sections,--fatal-warnings",
+        "-T", "extra.ld", "-T", "private sdk/esp-rt/esp32s3/ram.ld",
+        "work/start.o", "-Wl,--wrap=blood_main", "wrapper.o", "-Wl,-u,first", "-Wl,-u,second",
+        "work/app/libsample_2.a", "work/esp_rtos/esp_rtos.o",
+        "work/esp_alloc/esp_alloc.o", "work/region.o", "work/esp_println/esp_println.o",
+        "board.o", "work/hal/libesp32s3_hal.a", "-o", "tmp/image.elf",
+    ]
+    assert options.profile == ["--profile", "80", "2", "2", "32767"]
+}
+
+test "SDK defaults to the caller, preparation and ELF-only builds are distinct" {
+    let plan = parse(["esp32s3", "_p", "app", "out", "--prepare", "stage"])?
+    assert plan.sdk == "."
+    assert plan.mode is .Prepare(path) && path == "stage"
+    let elf = parse(["esp32s3", "_p", "app", "out", "--elf-only"])?
+    assert elf.elf_only
+    assert elf.mode is .Build
+    assert elf.profile.is_empty()
+}
+
+priv fn invalid(args: [str]) -> bool {
+    try {
+        let _ = parse(args)?
+        false
+    } catch { BuildError { .. } => true }
+}
+
+test "reject malformed requests before running tools" {
+    assert invalid([])
+    assert invalid(["esp32c3", "app", "src", "out"])
+    for name in ["", "0test", "a-b", "a/b", "β"] {
+        assert invalid(["esp32s3", name.clone(), "src", "out"])
+    }
+    assert invalid(["esp32s3", "app", "src", "out", "--prepare", "w", "--reuse", "w"])
+    assert invalid(["esp32s3", "app", "src", "out", "--with", "fake"])
+    assert invalid(["esp32s3", "app", "src", "out", "--profile", "1", "2", "3"])
+    assert invalid(["esp32s3", "app", "src", "out", "--profile", "0x50", "2", "2", "40000"])
+    assert invalid(["esp32s3", "app", "src", "out", "--ldflag"])
+    assert invalid(["esp32s3", "app", "src", "out", "--prepare", "--elf-only"])
+    assert invalid(["esp32s3", "app", "src", "out", "--elf-only", "--profile", "80", "2", "2", "32767"])
+    assert invalid(["esp32s3", "app", "src", "out", "--extra"])
+    assert invalid(["esp32s3", "app", "src", "out", "another"])
+}
+
+test "existing output is preserved, including hidden files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("esp-build-check")?
+        defer std.r#test.TempDir.close(move temp)?
+        let out = temp.join("out")?
+        empty_dir(out)?
+        let hidden = "$out/.keep"
+        std.sys.write_text(hidden, "untouched")?
+        let rejected = try {
+            empty_dir(out)?
+            false
+        } catch {
+            BuildError { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.read_text(hidden)? == "untouched"
+    }
+}
